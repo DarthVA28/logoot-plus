@@ -217,6 +217,20 @@ fn generate_operations_impl(
 
     println!("convergence check passed!");
 
+    // The per-target op lists were cloned op by op during generation, so each op's heap
+    // parts (ids, identifier, payload) are scattered among the replicas' allocations.
+    // Reading them in the merge benchmark then costs a cache miss per op that has nothing
+    // to do with the CRDT. Re-copy the lists so they are laid out in apply order, as ops
+    // deserialized from the wire would be.
+    //
+    // Copy every list before freeing anything: if the replicas or the original lists were
+    // freed first, malloc would place the copies into the holes they leave and scatter
+    // them again. The originals and replicas are freed when this function returns.
+    let compact = |lists: &[Vec<WireDelta>]| -> Vec<Vec<WireDelta>> {
+        lists.iter().map(|ops| ops.clone()).collect()
+    };
+    let (local_ops, remote_ops) = (compact(&local_ops), compact(&remote_ops));
+
     Ok(GeneratedTrace {
         trace,
         local_ops,
