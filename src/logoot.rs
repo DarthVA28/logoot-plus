@@ -366,6 +366,56 @@ fn test_b2_inside_b1_with_delete() {
     assert_eq!(r1, r2, "1 vs 2: '{}' vs '{}'", r1, r2);
 }
 
+#[test]
+fn test_concurrent_delete_not_pending() {
+    // Sites 1 and 2 concurrently delete the same char. Whoever applies the second
+    // delete finds nothing to delete; since the insert was already received, that
+    // must not be queued as pending (it would never be drained, and would be
+    // replayed on every later extension of site 0's block).
+    let mut sys = LogootSplitSystem::new(3);
+    sys.ins(0, 0, "abcdef".to_string());
+    sys.merge_from(1, 0);
+    sys.merge_from(2, 0);
+
+    sys.del(1, 2, 3);
+    sys.del(2, 2, 3);
+    for (into, from) in [(0, 1), (0, 2), (1, 2), (2, 1)] {
+        sys.merge_from(into, from);
+    }
+
+    // Site 0 keeps typing at the end of its own block (same b_idx).
+    for _ in 0..5 {
+        let len = sys.read(0).len();
+        sys.ins(0, len, "x".to_string());
+    }
+    sys.merge_from(1, 0);
+    sys.merge_from(2, 0);
+
+    assert_eq!(sys.read(0), "abdefxxxxx");
+    for site in 0..3 {
+        assert_eq!(sys.read(site), sys.read(0));
+        let doc = &sys.network.documents[sys.network.index_of(site)];
+        assert!(doc.dotstore.pending.is_empty(), "site {} pending: {:?}", site, doc.dotstore.pending);
+    }
+}
+
+#[test]
+fn test_delete_before_insert_stays_pending() {
+    // Site 2 receives site 1's delete before site 0's insert: that delete IS pending.
+    let mut sys = LogootSplitSystem::new(3);
+    sys.ins(0, 0, "abc".to_string());
+    sys.merge_from(1, 0);
+    sys.del(1, 1, 2);
+
+    sys.merge_from(2, 1);
+    let idx = sys.network.index_of(2);
+    assert_eq!(sys.network.documents[idx].dotstore.pending.len(), 1);
+
+    sys.merge_from(2, 0);
+    assert_eq!(sys.read(2), "ac");
+    assert!(sys.network.documents[idx].dotstore.pending.is_empty());
+}
+
 #[cfg(test)]
 mod b2_inside_b1_stress {
     use super::*;
@@ -448,6 +498,14 @@ mod b2_inside_b1_stress {
                     contents[0], contents[i],
                     "Seed: {} -- Divergence between site 0 and site {}: '{}' vs '{}'",
                     seed, i, contents[0], contents[i]
+                );
+            }
+            // Everything has been delivered, so no delete can still be waiting on an insert.
+            for (i, doc) in self.docs.iter().enumerate() {
+                assert!(
+                    doc.dotstore.pending.values().all(|v| v.is_empty()),
+                    "Seed: {} -- site {} has leftover pending ops: {:?}",
+                    seed, i, doc.dotstore.pending
                 );
             }
         }

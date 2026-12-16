@@ -116,7 +116,9 @@ impl Document {
 
         // Some operations can now possibly be applied!
         if op.op_type == OperationType::Insert {
-            for (dot, _, _, _) in &op.ids {
+            for (dot, _, lo, hi) in &op.ids {
+                // Mark before draining: a replayed delete must see these seqs as received.
+                self.dotstore.mark_received(dot.site, *lo, *hi);
                 let pending_ops = self.dotstore.get_pending_for_block(dot.site, dot.b_idx);
                 for op in pending_ops {
                     self.apply_op(&op);
@@ -360,15 +362,14 @@ fn local_delete(doc: &mut Document, from: usize, to: usize) -> Delta {
         let block_idx = doc.blocks.node_block_idx(block);
  
         if start_del == 0 && end_del >= block_size {
-            // ── Case 1: delete entire block ─────────────────────────────
+            // Case 1: delete entire block 
             del_info.push((Dot{ site: creator, seq: block_ranges.0, b_idx: block_idx }, base_id, block_ranges.0, block_ranges.1));
             num_delete -= block_size;
- 
-            // *** DIRECT: uses path, no find_by_id ***
+
             doc.blocks.delete_target(&mut doc.dot_index, Some(block));
  
         } else if start_del == 0 {
-            // ── Case 2: delete from start of block ──────────────────────
+            // Case 2: delete from start of block 
             del_info.push((Dot{ site: creator, seq: block_ranges.0, b_idx: block_idx }, base_id, block_ranges.0, block_ranges.0 + end_del as u32));
             doc.blocks.truncate_content(&mut doc.dot_index, block, num_delete, DelLocation::Start);
             num_delete = 0;
@@ -400,26 +401,14 @@ fn remote_delete(doc: &mut Document, op: &WireDelta) {
         let ranges = doc.dot_index.overlapping_ranges(dot.site, dot.b_idx, *start, *end);
 
         if ranges.is_empty() {
-            doc.dotstore.add_to_pending(dot, WireDelta {
-                op_type: OperationType::Delete,
-                ids: vec![(dot.clone(), id.clone(), *start, *end)],
-                origin_left: None,
-                payload: None,
-                site: op.site,
-            });
+            defer_unreceived(doc, op.site, dot, id, *start, *end);
             continue;
         }
 
         let mut cursor = *end;
         for &(r_lo, r_hi, block) in ranges.iter().rev() {
             if cursor > r_hi {
-                doc.dotstore.add_to_pending(dot, WireDelta {
-                    op_type: OperationType::Delete,
-                    ids: vec![(dot.clone(), id.clone(), r_hi, cursor)],
-                    origin_left: None,
-                    payload: None,
-                    site: op.site,
-                });
+                defer_unreceived(doc, op.site, dot, id, r_hi, cursor);
             }
 
             let ov_lo = (*start).max(r_lo);
@@ -444,13 +433,22 @@ fn remote_delete(doc: &mut Document, op: &WireDelta) {
         }
 
         if cursor > *start {
-            doc.dotstore.add_to_pending(dot, WireDelta {
-                op_type: OperationType::Delete,
-                ids: vec![(dot.clone(), id.clone(), *start, cursor)],
-                origin_left: None,
-                payload: None,
-                site: op.site,
-            });
+            defer_unreceived(doc, op.site, dot, id, *start, cursor);
         }
+    }
+}
+
+/// [lo, hi) of `dot`'s block is not live in this replica. Seqs whose insert was already
+/// applied must have been deleted (by a concurrent op or locally), so the delete is a
+/// no-op for them. Only seqs whose insert hasn't arrived yet are queued as pending.
+fn defer_unreceived(doc: &mut Document, op_site: u32, dot: &Dot, id: &[u32], lo: u32, hi: u32) {
+    for (u_lo, u_hi) in doc.dotstore.unreceived(dot.site, lo, hi) {
+        doc.dotstore.add_to_pending(dot, WireDelta {
+            op_type: OperationType::Delete,
+            ids: vec![(*dot, id.to_vec(), u_lo, u_hi)],
+            origin_left: None,
+            payload: None,
+            site: op_site,
+        });
     }
 }
