@@ -1,12 +1,10 @@
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
-use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::document::Document;
 use crate::delta::{WireDelta};
-use crate::LogootSplitSystem;
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct TraceFile {
@@ -94,31 +92,23 @@ pub fn generate_operations_with_checks(
     generate_operations_impl(trace, check_every_txns, None)
 }
 
-fn ascii_replace_preserving_utf16(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_ascii() {
-            out.push(c);
-        } else {
-            // Preserve UTF-16 length: BMP → 1 '?', supplementary → 2 '?'
-            for _ in 0..c.len_utf16() {
-                out.push('?');
-            }
-        }
-    }
-    out
+/// Replace every non-ASCII char with a single '?'. Trace positions count Unicode code
+/// points, so each char must stay exactly one position wide (a supplementary char like an
+/// emoji is still one position, not two UTF-16 units).
+fn ascii_replace_per_char(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii() { c } else { '?' }).collect()
 }
 
 fn sanitize_to_ascii(trace: &mut TraceFile) {
     for txn in &mut trace.txns {
         for patch in &mut txn.patches {
             if !patch.2.is_ascii() {
-                patch.2 = ascii_replace_preserving_utf16(&patch.2);
+                patch.2 = ascii_replace_per_char(&patch.2);
             }
         }
     }
     if !trace.end_content.is_ascii() {
-        trace.end_content = ascii_replace_preserving_utf16(&trace.end_content);
+        trace.end_content = ascii_replace_per_char(&trace.end_content);
     }
 }
 
@@ -152,7 +142,7 @@ fn generate_operations_impl(
         }
     }
 
-    let mut system = LogootSplitSystem::new(trace.num_agents);
+    let mut docs: Vec<Document> = (0..trace.num_agents as u32).map(Document::new).collect();
 
     let mut local_ops = vec![Vec::<WireDelta>::new(); trace.num_agents];
     let mut remote_ops = vec![Vec::<WireDelta>::new(); trace.num_agents];
@@ -161,13 +151,9 @@ fn generate_operations_impl(
     let mut patch_count = 0usize;
     let order = schedule_txns(&trace)?;
     let mut processed_txns = 0usize;
+    let mut delivery = Delivery::new(&trace, &order);
 
-    let ancestor_map: Vec<Vec<usize>> = (0..trace.txns.len())
-    .map(|i| ancestor_agents_for_txn(&trace, i))
-    .collect();
-
-
-    for txn_idx in order {
+    for &txn_idx in &order {
         let txn = &trace.txns[txn_idx];
         if txn.agent >= trace.num_agents {
             return Err(format!(
@@ -178,23 +164,17 @@ fn generate_operations_impl(
 
         let sender = txn.agent;
 
-        // Bring sender replica up to the full causal frontier (including transitive parent deps).
-        // let ancestor_agents = ancestor_agents_for_txn(&trace, txn_idx);
-        for agent in &ancestor_map[txn_idx] {
-            if *agent != sender {
-                safe_merge_from(
-                    &mut system,
-                    sender,
-                    *agent,
-                    format!("while preparing txn {}", txn_idx),
-                )?;
-            }
-        }
+        // Bring the sender to exactly this txn's causal past: deliver the ancestor txns it
+        // has not applied yet, and nothing else. Concurrent ops must not be delivered, or
+        // the txn's positions would be interpreted against the wrong document state.
+        let missing = delivery.take_unseen_ancestors(sender, &txn.parents, &trace);
+        deliver_txns(&mut docs[sender], &missing, &delivery, &all_ops, txn_idx)?;
 
+        let ops_start = all_ops.len();
         for patch in &txn.patches {
             patch_count += 1;
             apply_patch_to_sender(
-                &mut system,
+                &mut docs[sender],
                 txn_idx,
                 sender,
                 patch,
@@ -205,11 +185,14 @@ fn generate_operations_impl(
             )?;
         }
 
+        delivery.op_range[txn_idx] = (ops_start, all_ops.len());
+        delivery.mark_seen(sender, txn_idx);
+
         processed_txns += 1;
         if let Some(n) = check_every_txns
             && processed_txns % n == 0
         {
-            run_periodic_sync_all_check(&system, processed_txns, txn_idx)?;
+            run_periodic_sync_all_check(&docs, &delivery, &all_ops, processed_txns, txn_idx)?;
         }
     }
 
@@ -219,13 +202,16 @@ fn generate_operations_impl(
         op_count: all_ops.len(),
     };
 
-    // Final convergence check
-    let num_agents = system.network.documents.len();
-    system.network.sync_all();
-    let expected = system.network.documents[0].read();
+    // Final convergence check: deliver every txn each replica has not seen yet.
+    let num_agents = docs.len();
+    for (agent, doc) in docs.iter_mut().enumerate() {
+        let missing = delivery.unseen(agent);
+        deliver_txns(doc, &missing, &delivery, &all_ops, usize::MAX)?;
+    }
+    let expected = docs[0].read();
     for i in 1..num_agents {
-        let content = system.network.documents[i].read();
-        assert_eq!(content, expected, 
+        let content = docs[i].read();
+        assert_eq!(content, expected,
             "convergence check failed: replica {} diverged from replica 0", i);
     }
 
@@ -240,18 +226,107 @@ fn generate_operations_impl(
     })
 }
 
+/// Exact causal delivery bookkeeping for trace replay.
+struct Delivery {
+    /// Per agent: bitset over txn indices of the txns applied at that replica. Always
+    /// ancestor-closed, so ancestor walks can stop at the first seen txn.
+    seen: Vec<Vec<u64>>,
+    /// Position of each txn in the schedule (a topological order).
+    rank: Vec<usize>,
+    /// Per txn: the range of its ops in `all_ops` (empty until the txn is executed).
+    op_range: Vec<(usize, usize)>,
+    /// Txns in schedule order.
+    order: Vec<usize>,
+}
+
+impl Delivery {
+    fn new(trace: &TraceFile, order: &[usize]) -> Self {
+        let n = trace.txns.len();
+        let mut rank = vec![0usize; n];
+        for (r, &t) in order.iter().enumerate() {
+            rank[t] = r;
+        }
+        Delivery {
+            seen: vec![vec![0u64; n.div_ceil(64)]; trace.num_agents],
+            rank,
+            op_range: vec![(0, 0); n],
+            order: order.to_vec(),
+        }
+    }
+
+    fn is_seen(&self, agent: usize, txn: usize) -> bool {
+        self.seen[agent][txn / 64] & (1u64 << (txn % 64)) != 0
+    }
+
+    fn mark_seen(&mut self, agent: usize, txn: usize) {
+        self.seen[agent][txn / 64] |= 1u64 << (txn % 64);
+    }
+
+    /// The ancestors of a txn with `parents` that `agent` has not applied, in schedule
+    /// order. Marks them seen.
+    fn take_unseen_ancestors(&mut self, agent: usize, parents: &[usize], trace: &TraceFile) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut stack: Vec<usize> = parents.to_vec();
+        while let Some(t) = stack.pop() {
+            if self.is_seen(agent, t) {
+                continue;
+            }
+            self.mark_seen(agent, t);
+            out.push(t);
+            stack.extend_from_slice(&trace.txns[t].parents);
+        }
+        out.sort_unstable_by_key(|&t| self.rank[t]);
+        out
+    }
+
+    /// Every executed txn `agent` has not applied, in schedule order (does not mark them).
+    fn unseen(&self, agent: usize) -> Vec<usize> {
+        self.order.iter().copied().filter(|&t| !self.is_seen(agent, t)).collect()
+    }
+}
+
+fn deliver_txns(
+    doc: &mut Document,
+    txns: &[usize],
+    delivery: &Delivery,
+    all_ops: &[WireDelta],
+    for_txn: usize,
+) -> Result<(), String> {
+    for &t in txns {
+        let (lo, hi) = delivery.op_range[t];
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            for op in &all_ops[lo..hi] {
+                doc.apply_remote_op(op);
+            }
+        }));
+        if result.is_err() {
+            let context = if for_txn == usize::MAX {
+                "during final sync".to_string()
+            } else {
+                format!("while preparing txn {}", for_txn)
+            };
+            return Err(format!(
+                "merge panic: delivering txn {} to replica {} {}",
+                t, doc.site_id(), context
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run_periodic_sync_all_check(
-    system: &LogootSplitSystem,
+    docs: &[Document],
+    delivery: &Delivery,
+    all_ops: &[WireDelta],
     processed_txns: usize,
     last_txn_idx: usize,
 ) -> Result<(), String> {
-    let mut probe_network = system.network.clone();
-    probe_network.sync_all();
-
     let mut expected = None::<String>;
     let mut expected_site = None::<u32>;
 
-    for doc in &mut probe_network.documents {
+    for (agent, doc) in docs.iter().enumerate() {
+        let mut doc = doc.clone();
+        deliver_txns(&mut doc, &delivery.unseen(agent), delivery, all_ops, last_txn_idx)?;
         let site = doc.site_id();
         let content = doc.read();
 
@@ -464,7 +539,7 @@ pub fn measure_merge_rss(generated: &GeneratedTrace, target: usize) -> Result<(R
 }
 
 fn apply_patch_to_sender(
-    system: &mut LogootSplitSystem,
+    doc: &mut Document,
     txn_idx: usize,
     sender: usize,
     patch: &Patch,
@@ -473,9 +548,6 @@ fn apply_patch_to_sender(
     remote_ops: &mut [Vec<WireDelta>],
     all_ops: &mut Vec<WireDelta>,
 ) -> Result<(), String> {
-    let sender_u32 = sender as u32;
-    let sender_idx = system.network.index_of(sender_u32);
-
     let pos_utf16 = patch.0;
     let del_len_utf16 = patch.1;
     let ins = &patch.2;
@@ -484,15 +556,11 @@ fn apply_patch_to_sender(
 
     // Fast path: most traces already use Rust-char-compatible coordinates.
     // Fallback to UTF-16 conversion only when bounds are invalid.
-    let doc_size_before = {
-        let doc = &system.network.documents[sender_idx];
-        doc.blocks.tree_size()
-    };
+    let doc_size_before = doc.blocks.tree_size();
     let mut to = pos.saturating_add(del_len);
     let mut converted_from_utf16 = false;
     if pos > doc_size_before || to > doc_size_before {
         let (from, conv_to) = {
-            let doc = &mut system.network.documents[sender_idx];
             let content = doc.read();
             let from = utf16_to_char_index(&content, pos_utf16);
             let conv_to = utf16_to_char_index(&content, pos_utf16.saturating_add(del_len_utf16));
@@ -518,21 +586,12 @@ fn apply_patch_to_sender(
                 converted_from_utf16
             ));
         }
-        let op = {
-            let doc = &mut system.network.documents[sender_idx];
-            doc.del(pos, to)
-        };
-        system.network.broadcast(op.clone(), sender_u32);
+        let op = doc.del(pos, to);
         record_op(op, sender, target_mask, local_ops, remote_ops, all_ops);
     }
 
     if !ins.is_empty() {
-        let maybe_op = {
-            let doc = &mut system.network.documents[sender_idx];
-            doc.ins(pos, ins.clone())
-        };
-        if let Some(op) = maybe_op {
-            system.network.broadcast(op.clone(), sender_u32);
+        if let Some(op) = doc.ins(pos, ins.clone()) {
             record_op(op, sender, target_mask, local_ops, remote_ops, all_ops);
         }
     }
@@ -585,25 +644,6 @@ fn build_local_state(generated: &GeneratedTrace, target: usize) -> Result<Docume
     Ok(doc)
 }
 
-fn safe_merge_from(
-    system: &mut LogootSplitSystem,
-    into: usize,
-    from: usize,
-    context: String,
-) -> Result<(), String> {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        system.merge_from(into as u32, from as u32);
-    }));
-
-    if result.is_err() {
-        return Err(format!(
-            "merge panic: merge_from({}, {}) {}",
-            into, from, context
-        ));
-    }
-    Ok(())
-}
-
 fn schedule_txns(trace: &TraceFile) -> Result<Vec<usize>, String> {
     let n = trace.txns.len();
     let mut in_degree = vec![0usize; n];
@@ -636,27 +676,6 @@ fn schedule_txns(trace: &TraceFile) -> Result<Vec<usize>, String> {
     Ok(order)
 }
 
-fn ancestor_agents_for_txn(trace: &TraceFile, txn_idx: usize) -> Vec<usize> {
-    let mut seen_txns = vec![false; trace.txns.len()];
-    let mut stack = trace.txns[txn_idx].parents.clone();
-    let mut agents = BTreeSet::<usize>::new();
-
-    while let Some(parent_idx) = stack.pop() {
-        if seen_txns[parent_idx] {
-            continue;
-        }
-        seen_txns[parent_idx] = true;
-
-        let parent_txn = &trace.txns[parent_idx];
-        agents.insert(parent_txn.agent);
-        for ancestor in &parent_txn.parents {
-            stack.push(*ancestor);
-        }
-    }
-
-    agents.into_iter().collect::<Vec<_>>()
-}
-
 fn validate_target(generated: &GeneratedTrace, target: usize) -> Result<(), String> {
     if target >= generated.trace.num_agents {
         return Err(format!(
@@ -687,7 +706,57 @@ fn read_rss_bytes() -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Patch, TraceFile, TraceTxn, schedule_txns, utf16_to_char_index};
+    use super::{
+        Patch, TraceFile, TraceTxn, ascii_replace_per_char, generate_operations,
+        merge_remote_cpu_once, schedule_txns, utf16_to_char_index,
+    };
+
+    fn txn(parents: Vec<usize>, agent: usize, patches: Vec<Patch>) -> TraceTxn {
+        TraceTxn { parents, num_children: 0, agent, time: String::new(), patches }
+    }
+
+    fn p(pos: usize, del: usize, ins: &str) -> Patch {
+        Patch(pos, del, ins.to_string())
+    }
+
+    #[test]
+    fn delivers_only_causal_past() {
+        // txn 3 (agent 2) only knows txns 0 and 1. Agent 0's concurrent txn 2 must not be
+        // delivered before it runs, or its delete at pos 3 would hit 'c' instead of 'Z'.
+        let trace = TraceFile {
+            kind: "concurrent".to_string(),
+            end_content: "Yabc".to_string(),
+            num_agents: 3,
+            txns: vec![
+                txn(vec![], 0, vec![p(0, 0, "abc")]),
+                txn(vec![0], 1, vec![p(3, 0, "Z")]),
+                txn(vec![0], 0, vec![p(0, 0, "Y")]),
+                txn(vec![1], 2, vec![p(3, 1, "")]),
+            ],
+        };
+        let generated = generate_operations(trace).expect("generation should succeed");
+        for target in 0..3 {
+            let check = merge_remote_cpu_once(&generated, target).expect("merge should succeed");
+            assert!(check.matches, "target {target}: got {:?}", check.observed_content);
+        }
+    }
+
+    #[test]
+    fn sanitize_keeps_one_position_per_char() {
+        assert_eq!(ascii_replace_per_char("a😀é b"), "a?? b");
+        let trace = TraceFile {
+            kind: "sequential".to_string(),
+            end_content: "x😀y".to_string(),
+            num_agents: 1,
+            txns: vec![
+                txn(vec![], 0, vec![p(0, 0, "x😀😀y")]),
+                txn(vec![0], 0, vec![p(2, 1, "")]),
+            ],
+        };
+        let generated = generate_operations(trace).expect("generation should succeed");
+        let check = merge_remote_cpu_once(&generated, 0).expect("merge should succeed");
+        assert!(check.matches, "got {:?}", check.observed_content);
+    }
 
     #[test]
     fn schedules_txns_by_parents() {

@@ -383,7 +383,11 @@ impl Tree {
             } else {
                 0
             };
-            if curr < left_count {
+            // At a block boundary (`curr == left_count`) prefer the node that *ends* at
+            // `pos`, i.e. descend left. Otherwise which node is returned depends on tree
+            // shape, and a local insert at the end of its own block would sometimes miss
+            // the block and allocate a new identifier instead of extending it.
+            if curr < left_count || (curr == left_count && left_count > 0) {
                 i = left;
             } else if curr <= left_count + node.size {
                 covered += left_count;
@@ -795,6 +799,34 @@ impl Tree {
         // ── Walk right comparing IDs ───────────────────────────────────
         let mut prev = prev;
         let mut resolved: Option<Identifier> = None;
+
+        // Remote extension: the run directly continues the finger's own block (same
+        // creator, block and base, next offset). Append to the finger instead of
+        // creating a new node with a freshly interned copy of the base.
+        {
+            let f = &self.nodes[prev];
+            if f.creator == site
+                && f.block_idx == block_idx
+                && f.offset + f.size as u32 == offset
+                && id_arena.get_slice_unchecked(f.base_id) == base
+            {
+                let f_base = f.base_id;
+                let overlaps_existing = self.base_id_max_offset(f_base).map_or(false, |hi| offset < hi);
+                let fits = !overlaps_existing
+                    && match f.list_next {
+                        None => true,
+                        Some(nxt) => id_arena.num_insertable(
+                            f_base, offset,
+                            self.nodes[nxt].base_id, self.nodes[nxt].offset, len,
+                        ) >= len,
+                    };
+                if fits {
+                    self.extend_content(dot_index, prev, &content);
+                    return f_base;
+                }
+                resolved = Some(f_base);
+            }
+        }
 
         loop {
             let cand = match self.nodes[prev].list_next {
