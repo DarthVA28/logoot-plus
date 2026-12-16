@@ -85,7 +85,7 @@ impl Tree {
     #[inline(always)]
     pub fn node_left_count(&self, node: Option<usize>) -> usize { 
         if node.is_none() { return 0; }
-        let left= self.nodes[node.unwrap()].left;
+        let left= self.nodes[node.unwrap()].left.get();
         left.map_or(0, |index| self.nodes[index].subtree_count)
     }
 
@@ -133,9 +133,8 @@ impl Tree {
         node.size += added_size;
         // update the offsets of the base 
         let base_id = node.base_id;
-        if let Some((lo, hi)) = self.base_to_offsets.get(&base_id) {
-            let new_hi = hi + added_size as u32;
-            self.base_to_offsets.insert(base_id, (*lo, new_hi));
+        if let Some((_, hi)) = self.base_to_offsets.get_mut(&base_id) {
+            *hi += added_size as u32;
         } 
         dot_index.on_block_extended(node.creator, node.block_idx, node.offset, node.offset + node.size as u32);
         self.propagate_size_delta(node_idx, added_size as isize);
@@ -176,34 +175,34 @@ impl Tree {
 impl Tree {
     #[inline]
     fn list_link_after(&mut self, existing: usize, new_idx: usize) {
-        let old_next = self.nodes[existing].list_next;
-        self.nodes[new_idx].list_prev = Some(existing);
-        self.nodes[new_idx].list_next = old_next;
-        self.nodes[existing].list_next = Some(new_idx);
+        let old_next = self.nodes[existing].list_next.get();
+        self.nodes[new_idx].list_prev = (Some(existing)).into();
+        self.nodes[new_idx].list_next = (old_next).into();
+        self.nodes[existing].list_next = (Some(new_idx)).into();
         if let Some(n) = old_next {
-            self.nodes[n].list_prev = Some(new_idx);
+            self.nodes[n].list_prev = (Some(new_idx)).into();
         }
     }
 
     #[inline]
     fn list_link_before(&mut self, existing: usize, new_idx: usize) {
-        let old_prev = self.nodes[existing].list_prev;
-        self.nodes[new_idx].list_next = Some(existing);
-        self.nodes[new_idx].list_prev = old_prev;
-        self.nodes[existing].list_prev = Some(new_idx);
+        let old_prev = self.nodes[existing].list_prev.get();
+        self.nodes[new_idx].list_next = (Some(existing)).into();
+        self.nodes[new_idx].list_prev = (old_prev).into();
+        self.nodes[existing].list_prev = (Some(new_idx)).into();
         if let Some(p) = old_prev {
-            self.nodes[p].list_next = Some(new_idx);
+            self.nodes[p].list_next = (Some(new_idx)).into();
         }
     }
 
     #[inline]
     fn list_unlink(&mut self, idx: usize) {
-        let p = self.nodes[idx].list_prev;
-        let n = self.nodes[idx].list_next;
-        if let Some(pi) = p { self.nodes[pi].list_next = n; }
-        if let Some(ni) = n { self.nodes[ni].list_prev = p; }
-        self.nodes[idx].list_prev = None;
-        self.nodes[idx].list_next = None;
+        let p = self.nodes[idx].list_prev.get();
+        let n = self.nodes[idx].list_next.get();
+        if let Some(pi) = p { self.nodes[pi].list_next = (n).into(); }
+        if let Some(ni) = n { self.nodes[ni].list_prev = (p).into(); }
+        self.nodes[idx].list_prev = (None).into();
+        self.nodes[idx].list_next = (None).into();
     }
 }
 
@@ -211,8 +210,8 @@ impl Tree {
 impl Tree {    
     #[inline(always)]
     fn update_node(&mut self, idx: usize) {
-        let left = self.nodes[idx].left;
-        let right = self.nodes[idx].right;
+        let left = self.nodes[idx].left.get();
+        let right = self.nodes[idx].right.get();
         let lh = self.node_height(left);
         let rh = self.node_height(right);
         let lc = self.node_subtree_count(left);
@@ -227,7 +226,7 @@ impl Tree {
         loop {
             let n = &mut self.nodes[node];
             n.subtree_count = (n.subtree_count as isize + delta) as usize;
-            match n.parent {
+            match n.parent.get() {
                 Some(p) => node = p,
                 None => break,
             }
@@ -236,18 +235,18 @@ impl Tree {
 
     fn balance_factor(&self, node: usize) -> i32 { 
         let n = &self.nodes[node];
-        self.node_height(n.right) - self.node_height(n.left)
+        self.node_height(n.right.get()) - self.node_height(n.left.get())
     }
 
     fn rotate_right(&mut self, y: usize) -> usize { 
-        let x = self.nodes[y].left.expect("rotate_right: No left child");
-        let b  = self.nodes[x].right;
-        self.nodes[x].right = Some(y);
-        self.nodes[y].left = b;
-        self.nodes[x].parent = self.nodes[y].parent;
-        self.nodes[y].parent = Some(x);
+        let x = self.nodes[y].left.get().expect("rotate_right: No left child");
+        let b  = self.nodes[x].right.get();
+        self.nodes[x].right = (Some(y)).into();
+        self.nodes[y].left = (b).into();
+        self.nodes[x].parent = (self.nodes[y].parent.get()).into();
+        self.nodes[y].parent = (Some(x)).into();
         if let Some(b_idx) = b {
-            self.nodes[b_idx].parent = Some(y);
+            self.nodes[b_idx].parent = (Some(y)).into();
         }
         self.update_node(y);
         self.update_node(x);
@@ -255,14 +254,14 @@ impl Tree {
     }
 
     fn rotate_left(&mut self, x: usize) -> usize {
-        let y = self.nodes[x].right.expect("rotate_left: No right child");
-        let b = self.nodes[y].left;
-        self.nodes[y].left = Some(x);
-        self.nodes[x].right = b;
-        self.nodes[y].parent = self.nodes[x].parent;
-        self.nodes[x].parent = Some(y);
+        let y = self.nodes[x].right.get().expect("rotate_left: No right child");
+        let b = self.nodes[y].left.get();
+        self.nodes[y].left = (Some(x)).into();
+        self.nodes[x].right = (b).into();
+        self.nodes[y].parent = (self.nodes[x].parent.get()).into();
+        self.nodes[x].parent = (Some(y)).into();
         if let Some(b_idx) = b {
-            self.nodes[b_idx].parent = Some(x);
+            self.nodes[b_idx].parent = (Some(x)).into();
         }
         self.update_node(x);
         self.update_node(y);
@@ -276,20 +275,20 @@ impl Tree {
 
         if bf > 1 { 
             // Right heavy 
-            let r = self.nodes[idx].right.unwrap();
+            let r = self.nodes[idx].right.get().unwrap();
             if self.balance_factor(r) < 0 {
                 let rn = self.rotate_right(r);
-                self.nodes[idx].right = Some(rn);
-                // self.nodes[rn].parent = Some(idx);
+                self.nodes[idx].right = (Some(rn)).into();
+                // self.nodes[rn].parent = (Some(idx)).into();
             }
             self.rotate_left(idx)
         } else if bf < -1 {
             // left heavy 
-            let l = self.nodes[idx].left.unwrap();
+            let l = self.nodes[idx].left.get().unwrap();
             if self.balance_factor(l) > 0 {
                 let ln = self.rotate_left(l);
-                self.nodes[idx].left = Some(ln);
-                // self.nodes[ln].parent = Some(idx);
+                self.nodes[idx].left = (Some(ln)).into();
+                // self.nodes[ln].parent = (Some(idx)).into();
             }
             self.rotate_right(idx)
         } else { 
@@ -304,16 +303,16 @@ impl Tree {
         };
 
         loop {
-            let par = self.nodes[curr].parent;
+            let par = self.nodes[curr].parent.get();
             let old_h = self.nodes[curr].height;
             let fixed = self.avl_fix(curr);
 
             // Update parent's child pointer if rotation changed the subtree root
-            if let Some(parent) = self.nodes[fixed].parent {
-                if self.nodes[parent].left == Some(curr) {
-                    self.nodes[parent].left = Some(fixed);
+            if let Some(parent) = self.nodes[fixed].parent.get() {
+                if self.nodes[parent].left.get() == Some(curr) {
+                    self.nodes[parent].left = (Some(fixed)).into();
                 } else {
-                    self.nodes[parent].right = Some(fixed);
+                    self.nodes[parent].right = (Some(fixed)).into();
                 }
             } else {
                 self.root = Some(fixed);
@@ -327,7 +326,7 @@ impl Tree {
                     let mut walk = Some(p);
                     while let Some(pi) = walk {
                         self.update_node(pi);
-                        walk = self.nodes[pi].parent;
+                        walk = self.nodes[pi].parent.get();
                     }
                 }
                 _ => {}
@@ -349,18 +348,18 @@ impl Tree {
 impl Tree {
     #[inline(always)]
     pub fn next(&self, node: usize) -> Option<usize> {
-        self.nodes[node].list_next
+        self.nodes[node].list_next.get()
     }
 
     #[inline(always)]
     pub fn prev(&self, node: usize) -> Option<usize> {
-        self.nodes[node].list_prev
+        self.nodes[node].list_prev.get()
     }
 
     /// Leftmost node in the tree (list head).
     fn leftmost(&self) -> Option<usize> {
         let mut curr = self.root?;
-        while let Some(l) = self.nodes[curr].left {
+        while let Some(l) = self.nodes[curr].left.get() {
             curr = l;
         }
         Some(curr)
@@ -377,7 +376,7 @@ impl Tree {
         while let Some(index) = i { 
             let node = &nodes[index];
             // path_to_root.push(index);
-            let left = node.left;
+            let left = node.left.get();
             let left_count = if let Some(left_index) = left {
                 nodes[left_index].subtree_count
             } else {
@@ -395,7 +394,7 @@ impl Tree {
             } else { 
                 curr -= left_count + node.size;
                 covered += left_count + node.size;
-                i = node.right;
+                i = node.right.get();
             }
         }
         (None, covered)
@@ -412,7 +411,7 @@ impl Tree {
             last = Some(index);
             let node = &nodes[index];
             // path_to_root.push(index);
-            let left = node.left;
+            let left = node.left.get();
             let left_count = if let Some(left_index) = left {
                 nodes[left_index].subtree_count
             } else {
@@ -430,7 +429,7 @@ impl Tree {
             } else {
                 curr -= left_count + node.size;
                 covered += left_count + node.size;
-                i = node.right;
+                i = node.right.get();
             }
         }
         (last, covered)
@@ -445,7 +444,7 @@ impl Tree {
         base: &[u32], 
         offset: u32, 
         block_idx: u32, 
-        content: String, 
+        content: &str, 
         origin_left: Option<Dot>
     ) -> Identifier {
         let len = content.len() as u32;
@@ -458,17 +457,12 @@ impl Tree {
                     finger_node, origin.seq,
                     base, offset, block_idx, content,
                 );
-                if let Some((lo, hi)) = self.base_to_offsets.get(&base_id) {
-                    let new_hi = std::cmp::max(*hi, offset + len);
-                    self.base_to_offsets.insert(base_id, (*lo, new_hi));
-                } else {
-                    self.base_to_offsets.insert(base_id, (offset, offset + len));
-                }
+                self.extend_base_hi(base_id, offset, offset + len);
                 return base_id;
             }
         }
 
-        let idx = self.alloca(Node::new(content, Identifier::EMPTY, offset, site, block_idx));
+        let idx = self.alloca(Node::new(content.to_string(), Identifier::EMPTY, offset, site, block_idx));
         if self.is_empty() {
             let base_id = id_arena.intern(base);
             self.node_set_base_id(idx, base_id);
@@ -479,13 +473,17 @@ impl Tree {
         }
         let from = self.root.unwrap();
         let base_id = self.insert_rec(id_arena, dot_index, idx, base, offset, offset + len, from, len, site, block_idx);
-        if let Some((lo, hi)) = self.base_to_offsets.get(&base_id) {
-            let new_hi = std::cmp::max(*hi, offset + len);
-            self.base_to_offsets.insert(base_id.clone(), (*lo, new_hi));
-        } else {
-            self.base_to_offsets.insert(base_id.clone(), (offset, offset + len));
-        }
+        self.extend_base_hi(base_id, offset, offset + len);
         base_id
+    }
+
+    /// Record [lo, hi) for `base`: raise the stored upper bound, or insert the range.
+    #[inline(always)]
+    fn extend_base_hi(&mut self, base: Identifier, lo: u32, hi: u32) {
+        self.base_to_offsets
+            .entry(base)
+            .and_modify(|(_, h)| *h = (*h).max(hi))
+            .or_insert((lo, hi));
     }
 
     pub fn insert_rec(&mut self, id_arena: &mut IdArena, dot_index: &mut DotIndex, node: usize, node_base: &[u32], node_lo: u32, node_hi: u32, mut from: usize, len: u32, site: u32, block_idx: u32) -> Identifier {
@@ -506,12 +504,12 @@ impl Tree {
                 IdOrderingRelation::B1AfterB2E => {
                     let from_node = &mut self.nodes[from];
                     inserted_id = from_node.base_id;
-                    if let Some(r) = from_node.right {
+                    if let Some(r) = from_node.right.get() {
                         from = r;
                         continue;
                     } else {
-                        from_node.right = Some(node);
-                        self.nodes[node].parent = Some(from);
+                        from_node.right = (Some(node)).into();
+                        self.nodes[node].parent = (Some(from)).into();
                         self.node_set_base_id(node, inserted_id);
                         self.list_link_after(from, node);
                         dot_index.on_block_inserted(site, block_idx, node_lo, node_hi, node);
@@ -520,11 +518,11 @@ impl Tree {
                 }
                 IdOrderingRelation::B1AfterB2 => {
                     let from_node = &mut self.nodes[from];
-                    if let Some(r) = from_node.right {
+                    if let Some(r) = from_node.right.get() {
                         from = r;
                     } else {
-                        from_node.right = Some(node);
-                        self.nodes[node].parent = Some(from);
+                        from_node.right = (Some(node)).into();
+                        self.nodes[node].parent = (Some(from)).into();
                         // Intern the identifier if not already done 
                         if inserted_id == Identifier::EMPTY {
                             let base_id = id_arena.intern(node_base);
@@ -540,11 +538,11 @@ impl Tree {
                 },
                 IdOrderingRelation::B1BeforeB2 => {
                     let from_node = &mut self.nodes[from];
-                    if let Some(l) = from_node.left {
+                    if let Some(l) = from_node.left.get() {
                         from = l;
                     } else {
-                        from_node.left = Some(node);
-                        self.nodes[node].parent = Some(from);
+                        from_node.left = (Some(node)).into();
+                        self.nodes[node].parent = (Some(from)).into();
                         dot_index.on_block_inserted(site, block_idx, node_lo, node_hi, node);
                         // Intern the identifier
                         if inserted_id == Identifier::EMPTY {
@@ -561,11 +559,11 @@ impl Tree {
                 IdOrderingRelation::B1BeforeB2E => {
                     let from_node = &mut self.nodes[from];
                     inserted_id = from_node.base_id;
-                    if let Some(l) = from_node.left {
+                    if let Some(l) = from_node.left.get() {
                         from = l;
                     } else {
-                        from_node.left = Some(node);
-                        self.nodes[node].parent = Some(from);
+                        from_node.left = (Some(node)).into();
+                        self.nodes[node].parent = (Some(from)).into();
                         dot_index.on_block_inserted(site, block_idx, node_lo, node_hi, node);
                         self.node_set_base_id(node, inserted_id);
                         self.list_link_before(from, node); 
@@ -587,7 +585,7 @@ impl Tree {
                     let right_node = Node::new(rcontent, from_base_id.clone(), from_offset + sp, from_creator, from_block_idx);
                     let right_idx = self.alloca(right_node);
 
-                    let original_right = self.nodes[from].right;
+                    let original_right = self.nodes[from].right.get();
 
                     let from_node = &mut self.nodes[from];
                     from_node.content = from_content;
@@ -606,8 +604,8 @@ impl Tree {
                     self.list_link_after(from, node);
                     
                     let joined = self.join(Some(node), right_idx, original_right);
-                    self.nodes[joined].parent = Some(from);
-                    self.nodes[from].right = Some(joined);
+                    self.nodes[joined].parent = (Some(from)).into();
+                    self.nodes[from].right = (Some(joined)).into();
                     
                     // Update dot index 
                     let from_block_idx = self.nodes[from].block_idx;
@@ -626,12 +624,12 @@ impl Tree {
                     if let Some((_, hi)) = self.base_to_offsets.get(&b2_base) {
                         if node_lo < *hi {
                             let from_node = &mut self.nodes[from];
-                            if let Some(r) = from_node.right {
+                            if let Some(r) = from_node.right.get() {
                                 from = r;
                                 continue;
                             } else {
-                                from_node.right = Some(node);
-                                self.nodes[node].parent = Some(from);
+                                from_node.right = (Some(node)).into();
+                                self.nodes[node].parent = (Some(from)).into();
                                 self.node_set_base_id(node, node_base_id);
                                 dot_index.on_block_inserted(site, block_idx, node_lo, node_hi, node);
                                 self.list_link_after(from, node); 
@@ -641,12 +639,12 @@ impl Tree {
                     }
                     if self.nodes[from].creator != site || self.nodes[from].block_idx != block_idx {
                         let from_node = &mut self.nodes[from];
-                        if let Some(r) = from_node.right {
+                        if let Some(r) = from_node.right.get() {
                             from = r;
                             continue;
                         } else {
-                            from_node.right = Some(node);
-                            self.nodes[node].parent = Some(from);
+                            from_node.right = (Some(node)).into();
+                            self.nodes[node].parent = (Some(from)).into();
                             self.node_set_base_id(node, node_base_id);
                             dot_index.on_block_inserted(site, block_idx, node_lo, node_hi, node);
                             self.list_link_after(from, node);
@@ -662,7 +660,7 @@ impl Tree {
                         let n_insertable = id_arena.num_insertable(node_base_id, node_lo, r_base, r_offset, len);
                         // let n_insertable = id_arena.num_insertable(id_insert, id_next, len);
                         if n_insertable < len {
-                            from = self.nodes[from].right.unwrap();
+                            from = self.nodes[from].right.get().unwrap();
                         } else {
                             // take content first, then borrow from_node
                             let content = std::mem::take(&mut self.nodes[node].content);
@@ -700,12 +698,10 @@ impl Tree {
                         id_arena.find_split_point(node_base, node_lo, node_hi, b2_slice)
                     };
                     let content = std::mem::take(&mut self.nodes[node].content);
-                    let left_content  = content[..sp as usize].to_string();
-                    let right_content = content[sp as usize..].to_string();
                     
                     // FIXME!!
-                    let id1 = self.insert_by_id(site, id_arena, dot_index, node_base, node_lo, block_idx, left_content, None);
-                    let id2 = self.insert_by_id(site, id_arena, dot_index, node_base, node_lo + sp, block_idx, right_content, None);
+                    let id1 = self.insert_by_id(site, id_arena, dot_index, node_base, node_lo, block_idx, &content[..sp as usize], None);
+                    let id2 = self.insert_by_id(site, id_arena, dot_index, node_base, node_lo + sp, block_idx, &content[sp as usize..], None);
 
                     // id1 and id2 should be equal 
                     debug_assert_eq!(id1, id2);
@@ -718,11 +714,11 @@ impl Tree {
                 },
                 IdOrderingRelation::B1ConcatB2 => {
                     let from_node = &mut self.nodes[from];
-                    if let Some(l) = from_node.left {
+                    if let Some(l) = from_node.left.get() {
                         from = l;
                     } else {
-                        from_node.left = Some(node);
-                        self.nodes[node].parent = Some(from);
+                        from_node.left = (Some(node)).into();
+                        self.nodes[node].parent = (Some(from)).into();
                         // Intern the identifier
                         if inserted_id == Identifier::EMPTY {
                             let base_id = id_arena.intern(node_base);
@@ -754,7 +750,7 @@ impl Tree {
         base: &[u32],
         offset: u32,
         block_idx: u32,
-        content: String,
+        content: &str,
     ) -> Identifier {
         let len = content.len() as u32;
         let (f_lo, f_hi) = self.node_ranges(finger);
@@ -771,7 +767,7 @@ impl Tree {
             let f_offset = self.nodes[finger].offset;
             let creator = self.nodes[finger].creator;
             let f_block_idx = self.nodes[finger].block_idx;
-            let target_right = self.nodes[finger].right;
+            let target_right = self.nodes[finger].right.get();
 
             let full_content = std::mem::take(&mut self.nodes[finger].content);
             let left_content = full_content[..sp].to_string();
@@ -787,8 +783,8 @@ impl Tree {
             self.list_link_after(finger, right_idx);
 
             let joined = self.join(None, right_idx, target_right);
-            self.nodes[finger].right = Some(joined);
-            self.nodes[joined].parent = Some(finger);
+            self.nodes[finger].right = (Some(joined)).into();
+            self.nodes[joined].parent = (Some(finger)).into();
 
             self.rebalance(Some(finger), None);
             finger
@@ -813,7 +809,7 @@ impl Tree {
                 let f_base = f.base_id;
                 let overlaps_existing = self.base_id_max_offset(f_base).map_or(false, |hi| offset < hi);
                 let fits = !overlaps_existing
-                    && match f.list_next {
+                    && match f.list_next.get() {
                         None => true,
                         Some(nxt) => id_arena.num_insertable(
                             f_base, offset,
@@ -821,7 +817,7 @@ impl Tree {
                         ) >= len,
                     };
                 if fits {
-                    self.extend_content(dot_index, prev, &content);
+                    self.extend_content(dot_index, prev, content);
                     return f_base;
                 }
                 resolved = Some(f_base);
@@ -829,7 +825,7 @@ impl Tree {
         }
 
         loop {
-            let cand = match self.nodes[prev].list_next {
+            let cand = match self.nodes[prev].list_next.get() {
                 Some(c) => c,
                 None => break,
             };
@@ -859,7 +855,7 @@ impl Tree {
                         .map_or(false, |hi| offset < hi);
 
                     if same_block && !overlaps_existing {
-                        let fits = match self.nodes[cand].list_next {
+                        let fits = match self.nodes[cand].list_next.get() {
                             None => true,
                             Some(nxt) => {
                                 let n_base = self.nodes[nxt].base_id;
@@ -871,7 +867,7 @@ impl Tree {
                             }
                         };
                         if fits {
-                            self.extend_content(dot_index, cand, &content);
+                            self.extend_content(dot_index, cand, content);
                             return self.nodes[cand].base_id;
                         }
                     }
@@ -892,7 +888,7 @@ impl Tree {
                         )
                     };
                     let base_id = resolved.unwrap_or_else(|| id_arena.intern(base));
-                    let middle = Node::new(content, base_id, offset, site, block_idx);
+                    let middle = Node::new(content.to_string(), base_id, offset, site, block_idx);
                     self.split_and_insert_middle(dot_index, cand, sp as usize, middle);
                     return base_id;
                 }
@@ -907,9 +903,9 @@ impl Tree {
             }
         }
 
-        // Insert between prev and prev.list_next
+        // Insert between prev and prev.list_next.get()
         let base_id = resolved.unwrap_or_else(|| id_arena.intern(base));
-        let node = Node::new(content, base_id, offset, site, block_idx);
+        let node = Node::new(content.to_string(), base_id, offset, site, block_idx);
         self.insert_after(dot_index, prev, node);
         base_id
     }
@@ -918,21 +914,21 @@ impl Tree {
         self.list_unlink(target);
         let target_node = &self.nodes[target];
         let target_size = target_node.size;
-        // let parent_idx = target_node.parent;
+        // let parent_idx = target_node.parent.get();
 
-        if let Some(parent_idx) = target_node.parent {
+        if let Some(parent_idx) = target_node.parent.get() {
             let parent = &mut self.nodes[parent_idx];
-            if parent.left == Some(target) {
-                parent.left = replacement;
-            } else if parent.right == Some(target) {
-                parent.right = replacement;
+            if parent.left.get() == Some(target) {
+                parent.left = (replacement).into();
+            } else if parent.right.get() == Some(target) {
+                parent.right = (replacement).into();
             } else { 
                 panic!("splice: invalid path, target not a child of its parent");
             }
 
             // Also update the parent of the replacement node, if it exists
             if let Some(replacement_idx) = replacement {
-                self.nodes[replacement_idx].parent = Some(parent_idx);
+                self.nodes[replacement_idx].parent = (Some(parent_idx)).into();
             }
 
             self.free(target);
@@ -941,7 +937,7 @@ impl Tree {
             // Target is the root 
             self.root = replacement;
             if let Some(replacement_idx) = replacement {
-                self.nodes[replacement_idx].parent = None;
+                self.nodes[replacement_idx].parent = (None).into();
             }
             self.free(target);
             return;
@@ -970,7 +966,7 @@ impl Tree {
 
             match cmp {
                 IdOrderingRelation::B1AfterB2 | IdOrderingRelation::B2ConcatB1 => {
-                    if let Some(r) = self.nodes[curr].right {
+                    if let Some(r) = self.nodes[curr].right.get() {
                         curr = r;
                     } else {
                         // return Path::new();
@@ -978,7 +974,7 @@ impl Tree {
                     }
                 }
                 IdOrderingRelation::B1BeforeB2 | IdOrderingRelation::B1ConcatB2 => {
-                    if let Some(l) = self.nodes[curr].left {
+                    if let Some(l) = self.nodes[curr].left.get() {
                         curr = l;
                     } else {
                         // return Path::new();
@@ -1015,13 +1011,13 @@ impl Tree {
 impl Tree {
     #[inline(always)]
     fn register_base_offsets(&mut self, base: Identifier, offset: u32, size: u32) {
-        if let Some((lo, hi)) = self.base_to_offsets.get(&base) {
-            let new_lo = std::cmp::min(*lo, offset);
-            let new_hi = std::cmp::max(*hi, offset + size);
-            self.base_to_offsets.insert(base, (new_lo, new_hi));
-        } else {
-            self.base_to_offsets.insert(base, (offset, offset + size));
-        }
+        self.base_to_offsets
+            .entry(base)
+            .and_modify(|(lo, hi)| {
+                *lo = (*lo).min(offset);
+                *hi = (*hi).max(offset + size);
+            })
+            .or_insert((offset, offset + size));
     }
 
     pub fn insert_after(&mut self, dot_index: &mut DotIndex, target: usize, node: Node) -> usize {
@@ -1033,18 +1029,18 @@ impl Tree {
 
         let last;
 
-        if self.nodes[target].right.is_none() {
-            self.nodes[target].right = Some(new_idx);
-            self.nodes[new_idx].parent = Some(target);
+        if self.nodes[target].right.get().is_none() {
+            self.nodes[target].right = (Some(new_idx)).into();
+            self.nodes[new_idx].parent = (Some(target)).into();
             last = Some(target);
         } else {
             // Walk to the leftmost node in the right subtree.
-            let mut curr = self.nodes[target].right.unwrap();
-            while let Some(l) = self.nodes[curr].left {
+            let mut curr = self.nodes[target].right.get().unwrap();
+            while let Some(l) = self.nodes[curr].left.get() {
                 curr = l;
             }
-            self.nodes[curr].left = Some(new_idx);
-            self.nodes[new_idx].parent = Some(curr);
+            self.nodes[curr].left = (Some(new_idx)).into();
+            self.nodes[new_idx].parent = (Some(curr)).into();
             last = Some(curr);
         }
         self.list_link_after(target, new_idx);
@@ -1061,19 +1057,19 @@ impl Tree {
 
         let last;
 
-        if self.nodes[target].left.is_none() {
-            self.nodes[target].left = Some(new_idx);
-            self.nodes[new_idx].parent = Some(target);
+        if self.nodes[target].left.get().is_none() {
+            self.nodes[target].left = (Some(new_idx)).into();
+            self.nodes[new_idx].parent = (Some(target)).into();
             last = Some(target);
         } else {
             // Walk to the rightmost node in the left subtree.
-            let mut curr = self.nodes[target].left.unwrap();
+            let mut curr = self.nodes[target].left.get().unwrap();
             // extended_path.push(curr);
-            while let Some(r) = self.nodes[curr].right {
+            while let Some(r) = self.nodes[curr].right.get() {
                 curr = r;
             }
-            self.nodes[curr].right = Some(new_idx);
-            self.nodes[new_idx].parent = Some(curr);
+            self.nodes[curr].right = (Some(new_idx)).into();
+            self.nodes[new_idx].parent = (Some(curr)).into();
             last = Some(curr);
         }
         self.list_link_before(target, new_idx);
@@ -1091,7 +1087,7 @@ impl Tree {
         let base_id = self.nodes[target].base_id;
         let offset  = self.nodes[target].offset;
         let creator = self.nodes[target].creator;
-        let target_right = self.nodes[target].right;
+        let target_right = self.nodes[target].right.get();
         let target_block_idx = self.nodes[target].block_idx;
 
         let content = std::mem::take(&mut self.nodes[target].content);
@@ -1121,8 +1117,8 @@ impl Tree {
         self.list_link_after(target, middle_idx);
 
         let joined = self.join(Some(middle_idx), right_idx, target_right);
-        self.nodes[target].right = Some(joined);
-        self.nodes[joined].parent = Some(target);
+        self.nodes[target].right = (Some(joined)).into();
+        self.nodes[joined].parent = (Some(target)).into();
 
         self.rebalance(Some(target), Some(middle_size as isize));  // path ends at target, NOT at right_idx
         middle_idx
@@ -1137,8 +1133,8 @@ impl Tree {
             return;
         }
         let curr = target.unwrap();
-        let left  = self.nodes[curr].left;
-        let right = self.nodes[curr].right;
+        let left  = self.nodes[curr].left.get();
+        let right = self.nodes[curr].right.get();
         let target_creator = self.nodes[curr].creator;
         let target_offset = self.nodes[curr].offset;
         let target_block_idx = self.nodes[curr].block_idx;
@@ -1153,43 +1149,43 @@ impl Tree {
                 dot_index.on_block_deleted(target_creator, target_block_idx, target_offset);
             }
             (Some(l), Some(r)) => {
-                let succ = self.nodes[curr].list_next.unwrap();
-                debug_assert_eq!(self.nodes[curr].list_next, Some(succ));
+                let succ = self.nodes[curr].list_next.get().unwrap();
+                debug_assert_eq!(self.nodes[curr].list_next.get(), Some(succ));
                 self.list_unlink(curr);
 
-                let succ_right = self.nodes[succ].right;
-                let target_parent = self.nodes[curr].parent;
+                let succ_right = self.nodes[succ].right.get();
+                let target_parent = self.nodes[curr].parent.get();
                 let rebalance_from;
 
                 if succ == r {
                     // Successor is the direct right child of target.
                     // Just give it target's left child.
-                    self.nodes[succ].left = Some(l);
-                    self.nodes[l].parent = Some(succ);
+                    self.nodes[succ].left = (Some(l)).into();
+                    self.nodes[l].parent = (Some(succ)).into();
                     rebalance_from = succ;
                 } else {
                     // Successor is deeper. Detach it from its parent.
-                    let succ_parent = self.nodes[succ].parent.unwrap();
-                    self.nodes[succ_parent].left = succ_right;
+                    let succ_parent = self.nodes[succ].parent.get().unwrap();
+                    self.nodes[succ_parent].left = (succ_right).into();
                     if let Some(sr) = succ_right {
-                        self.nodes[sr].parent = Some(succ_parent);
+                        self.nodes[sr].parent = (Some(succ_parent)).into();
                     }
 
                     // Wire successor into target's position
-                    self.nodes[succ].left = Some(l);
-                    self.nodes[succ].right = Some(r);
-                    self.nodes[l].parent = Some(succ);
-                    self.nodes[r].parent = Some(succ);
+                    self.nodes[succ].left = (Some(l)).into();
+                    self.nodes[succ].right = (Some(r)).into();
+                    self.nodes[l].parent = (Some(succ)).into();
+                    self.nodes[r].parent = (Some(succ)).into();
                     rebalance_from = succ_parent;
                 }
 
                 // Rewire target's parent to point to successor
-                self.nodes[succ].parent = target_parent;
+                self.nodes[succ].parent = (target_parent).into();
                 if let Some(p) = target_parent {
-                    if self.nodes[p].left == Some(curr) {
-                        self.nodes[p].left = Some(succ);
+                    if self.nodes[p].left.get() == Some(curr) {
+                        self.nodes[p].left = (Some(succ)).into();
                     } else {
-                        self.nodes[p].right = Some(succ);
+                        self.nodes[p].right = (Some(succ)).into();
                     }
                 } else {
                     self.root = Some(succ);
@@ -1213,7 +1209,7 @@ impl Tree {
         let base_id = self.nodes[target].base_id;
         let offset  = self.nodes[target].offset;
         let creator = self.nodes[target].creator;
-        let target_right = self.nodes[target].right;
+        let target_right = self.nodes[target].right.get();
         let target_size = self.nodes[target].size;
         let target_block_idx = self.nodes[target].block_idx;
 
@@ -1232,8 +1228,8 @@ impl Tree {
         // In-order: target(left half), right_idx, original_right...
         // No middle element here — right_idx is the separator
         let joined = self.join(None, right_idx, target_right);
-        self.nodes[target].right = Some(joined);
-        self.nodes[joined].parent = Some(target);
+        self.nodes[target].right = (Some(joined)).into();
+        self.nodes[joined].parent = (Some(target)).into();
 
         // Update dot index
         dot_index.on_block_middle_deleted(creator, target_block_idx, offset, offset+start as u32, 
@@ -1275,7 +1271,7 @@ impl<'a> Iterator for InOrderIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let idx = self.current?;
         let node = &self.tree.nodes[idx];
-        self.current = node.list_next;
+        self.current = node.list_next.get();
         Some(node)
     }
 }
@@ -1294,8 +1290,8 @@ impl Tree {
         let node = &self.nodes[idx];
 
         // formatting helpers
-        let left = node.left.map_or("·".to_string(), |x| x.to_string());
-        let right = node.right.map_or("·".to_string(), |x| x.to_string());
+        let left = node.left.get().map_or("·".to_string(), |x| x.to_string());
+        let right = node.right.get().map_or("·".to_string(), |x| x.to_string());
 
         let base = &node.base_id;
         let base = id_arena.get_slice_unchecked(*base);
@@ -1329,7 +1325,7 @@ impl Tree {
             if is_last { "    " } else { "│   " }
         );
 
-        match (node.left, node.right) {
+        match (node.left.get(), node.right.get()) {
             (Some(l), Some(r)) => {
                 self.print_node(id_arena, l, &new_prefix, false);
                 self.print_node(id_arena, r, &new_prefix, true);
@@ -1353,7 +1349,7 @@ impl Tree {
         let mut curr = self.leftmost();
         while let Some(idx) = curr {
             res.push_str(&self.nodes[idx].content);
-            curr = self.nodes[idx].list_next;
+            curr = self.nodes[idx].list_next.get();
         }
         res
     }
@@ -1384,12 +1380,12 @@ impl Tree {
     pub fn check_avl(&self) -> bool {
         fn check_avl_rec(tree: &Tree, idx: usize) -> Result<usize, String> {
             let node = &tree.nodes[idx];
-            let left_height = if let Some(l) = node.left {
+            let left_height = if let Some(l) = node.left.get() {
                 check_avl_rec(tree, l)?
             } else {
                 0
             };
-            let right_height = if let Some(r) = node.right {
+            let right_height = if let Some(r) = node.right.get() {
                 check_avl_rec(tree, r)?
             } else {
                 0
@@ -1425,13 +1421,13 @@ impl Tree {
 
         if (lh - rh).abs() <= 1 {
             // Heights are close — mid becomes the root directly
-            self.nodes[mid].left = l;
-            self.nodes[mid].right = r;
+            self.nodes[mid].left = (l).into();
+            self.nodes[mid].right = (r).into();
             if let Some(li) = l {
-                self.nodes[li].parent = Some(mid);
+                self.nodes[li].parent = (Some(mid)).into();
             }
             if let Some(ri) = r {
-                self.nodes[ri].parent = Some(mid);
+                self.nodes[ri].parent = (Some(mid)).into();
             }
             self.update_node(mid);
             return mid;
@@ -1440,18 +1436,18 @@ impl Tree {
         if lh > rh + 1 {
             // Left tree is taller: walk down its right spine
             let li = l.unwrap();
-            let lr = self.nodes[li].right;
+            let lr = self.nodes[li].right.get();
             let new_right = self.join(lr, mid, r);
-            self.nodes[li].right = Some(new_right);
-            self.nodes[new_right].parent = Some(li);
+            self.nodes[li].right = (Some(new_right)).into();
+            self.nodes[new_right].parent = (Some(li)).into();
             self.avl_fix(li)
         } else {
             // Right tree is taller: walk down its left spine
             let ri = r.unwrap();
-            let rl = self.nodes[ri].left;
+            let rl = self.nodes[ri].left.get();
             let new_left = self.join(l, mid, rl);
-            self.nodes[ri].left = Some(new_left);
-            self.nodes[new_left].parent = Some(ri);
+            self.nodes[ri].left = (Some(new_left)).into();
+            self.nodes[new_left].parent = (Some(ri)).into();
             self.avl_fix(ri)
         }
     }

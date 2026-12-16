@@ -16,7 +16,7 @@ pub struct Dot {
 pub struct DotStore { 
     pub versions: HashMap<u32, u32>,
     pub missing: HashMap<u32, HashSet<u32>>,
-    pub pending: HashMap<(u32, u32), Vec<WireDelta>>,
+    pub pending: AHashMap<(u32, u32), Vec<WireDelta>>,
     /// Per origin site: the insert seqs applied at this replica, as sorted, disjoint,
     /// non-adjacent half-open intervals. With per-sender FIFO delivery this stays a
     /// single interval per site.
@@ -25,7 +25,7 @@ pub struct DotStore {
 
 impl DotStore {
     pub fn new() -> Self {
-        DotStore { versions: HashMap::new(), missing: HashMap::new(), pending: HashMap::new(), received: AHashMap::new() }
+        DotStore { versions: HashMap::new(), missing: HashMap::new(), pending: AHashMap::new(), received: AHashMap::new() }
     }
 
     /// Record that insert seqs [lo, hi) from `site` have been applied.
@@ -113,6 +113,10 @@ impl DotStore {
     // }
 
     pub fn get_pending_for_block(&mut self, site: u32, block_idx: u32) -> Vec<WireDelta> {
+        // Called after every remote insert; the map is almost always empty.
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
         let key = (site, block_idx);
         self.pending.remove(&key).unwrap_or_default()
     }

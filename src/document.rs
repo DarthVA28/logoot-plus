@@ -168,7 +168,7 @@ fn extend_block(doc: &mut Document, text: String, block: usize, site: u32) -> De
         let next_offsets = doc.blocks.node_ranges(nxt_block);
         let n = doc.id_arena.num_insertable(insert_base, insert_offsets.1, next_base, next_offsets.0, text_len);
         if n < text_len {
-            // Can't extend — not enough room before the next block.
+            // Can't extend, not enough room before the next block.
             let base = generate_base(&mut doc.id_arena, insert_base, insert_offsets.1-1, next_base, next_offsets.0, &mut doc.state);
             let block_idx = doc.state.block_idx;
             doc.state.block_idx += 1;
@@ -338,7 +338,7 @@ fn remote_insert(doc: &mut Document, op: &WireDelta) -> Identifier {
     let site = op.site;
 
     // Find and insert this id 
-    doc.blocks.insert_by_id(site, &mut doc.id_arena, &mut doc.dot_index, base, offset, block_id, text.to_string(), op.origin_left)
+    doc.blocks.insert_by_id(site, &mut doc.id_arena, &mut doc.dot_index, base, offset, block_id, text, op.origin_left)
 }
 
 fn local_delete(doc: &mut Document, from: usize, to: usize) -> Delta {
