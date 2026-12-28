@@ -1,24 +1,29 @@
-use ahash::AHashMap as HashMap;
 use smallvec::SmallVec;
 
-type RangeList = SmallVec<[(u32, u32, usize); 4]>; // (seq_lo, seq_hi, node_idx)
+type RangeList = SmallVec<[(u32, u32, u32); 4]>; // (seq_lo, seq_hi, node_idx)
 
+/// Indexed directly by site id (site ids are < 2^16: see `encode_combined`).
 #[derive(Clone, Debug)]
 pub struct DotIndex {
-    replicas: HashMap<u32, Vec<RangeList>>,
+    replicas: Vec<Vec<RangeList>>,
 }
 
 impl DotIndex {
     pub fn new() -> Self {
-        DotIndex { replicas: HashMap::new() }
+        DotIndex { replicas: Vec::new() }
     }
 
     pub fn clear(&mut self) {
         self.replicas.clear();
     }
 
+    #[inline]
     fn ensure_slot(&mut self, creator: u32, block_idx: u32) -> &mut RangeList {
-        let blocks = self.replicas.entry(creator).or_default();
+        let c = creator as usize;
+        if self.replicas.len() <= c {
+            self.replicas.resize_with(c + 1, Vec::new);
+        }
+        let blocks = &mut self.replicas[c];
         let idx = block_idx as usize;
         if blocks.len() <= idx {
             blocks.resize(idx + 1, SmallVec::new());
@@ -28,18 +33,18 @@ impl DotIndex {
 
     #[inline]
     pub fn lookup(&self, site: u32, block_idx: u32, seq: u32) -> Option<usize> {
-        let blocks = self.replicas.get(&site)?;
+        let blocks = self.replicas.get(site as usize)?;
         let ranges = blocks.get(block_idx as usize)?;
         for &(lo, hi, node_idx) in ranges {
             if seq >= lo && seq < hi {
-                return Some(node_idx);
+                return Some(node_idx as usize);
             }
         }
         None
     }
 
     pub fn on_block_inserted(&mut self, creator: u32, block_idx: u32, seq_lo: u32, seq_hi: u32, node_idx: usize) {
-        self.ensure_slot(creator, block_idx).push((seq_lo, seq_hi, node_idx));
+        self.ensure_slot(creator, block_idx).push((seq_lo, seq_hi, node_idx as u32));
     }
 
     pub fn on_block_extended(&mut self, creator: u32, block_idx: u32, seq_lo: u32, new_hi: u32) {
@@ -66,7 +71,7 @@ impl DotIndex {
             }
         }
         assert!(found, "split: not found");
-        ranges.push((split_seq, old_hi, new_node_idx)); // right half
+        ranges.push((split_seq, old_hi, new_node_idx as u32)); // right half
     }
 
     pub fn on_block_deleted(&mut self, creator: u32, block_idx: u32, seq_lo: u32) {
@@ -102,7 +107,7 @@ impl DotIndex {
         let ranges = self.ensure_slot(creator, block_idx);
         for entry in ranges.iter_mut() {
             if entry.0 == seq_lo {
-                entry.2 = new_node_idx;
+                entry.2 = new_node_idx as u32;
                 return;
             }
         }
@@ -120,22 +125,22 @@ impl DotIndex {
                 break;
             }
         }
-        ranges.push((right_start, right_end, right_node)); // right half
+        ranges.push((right_start, right_end, right_node as u32)); // right half
     }
 
     pub fn total_ranges(&self) -> usize {
-        self.replicas.values().map(|blocks| blocks.iter().map(|r| r.len()).sum::<usize>()).sum()
+        self.replicas.iter().map(|blocks| blocks.iter().map(|r| r.len()).sum::<usize>()).sum()
     }
 
     /// Returns all ranges in the given block that overlap [query_lo, query_hi),
     /// sorted by seq_lo. Gaps in coverage become pending deletes.
     pub fn overlapping_ranges(&self, site: u32, block_idx: u32, query_lo: u32, query_hi: u32) -> SmallVec<[(u32, u32, usize); 4]> {
         let mut result = SmallVec::new();
-        if let Some(blocks) = self.replicas.get(&site) {
+        if let Some(blocks) = self.replicas.get(site as usize) {
             if let Some(ranges) = blocks.get(block_idx as usize) {
                 for &(lo, hi, node_idx) in ranges {
                     if lo < query_hi && hi > query_lo {
-                        result.push((lo, hi, node_idx));
+                        result.push((lo, hi, node_idx as usize));
                     }
                 }
             }

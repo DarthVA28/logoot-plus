@@ -150,8 +150,7 @@ impl Tree {
             debug_assert!(n.content.is_ascii(), "non-ASCII content in truncate");
             match location {
                 DelLocation::Start => {
-                    let kept = n.content.split_off(num_delete);
-                    n.content = kept;
+                    n.content.drain(..num_delete);
                     n.offset += num_delete as u32;
                 }
                 DelLocation::End => {
@@ -769,11 +768,7 @@ impl Tree {
             let f_block_idx = self.nodes[finger].block_idx;
             let target_right = self.nodes[finger].right.get();
 
-            let full_content = std::mem::take(&mut self.nodes[finger].content);
-            let left_content = full_content[..sp].to_string();
-            let right_content = full_content[sp..].to_string();
-
-            self.nodes[finger].content = left_content;
+            let right_content = self.nodes[finger].content.split_off(sp);
             self.nodes[finger].size = sp;
 
             let right_node = Node::new(right_content, base_id, f_offset + sp as u32, creator, f_block_idx);
@@ -1090,12 +1085,7 @@ impl Tree {
         let target_right = self.nodes[target].right.get();
         let target_block_idx = self.nodes[target].block_idx;
 
-        let content = std::mem::take(&mut self.nodes[target].content);
-        let left_content  = content[..sp].to_string();
-        let right_content = content[sp..].to_string();
-
-        // middle_idx
-        self.nodes[target].content = left_content;
+        let right_content = self.nodes[target].content.split_off(sp);
         self.nodes[target].size = sp;
 
         let right_node = Node::new(right_content, base_id, offset + sp as u32, creator, target_block_idx);
@@ -1213,11 +1203,8 @@ impl Tree {
         let target_size = self.nodes[target].size;
         let target_block_idx = self.nodes[target].block_idx;
 
-        let content = std::mem::take(&mut self.nodes[target].content);
-        let left_content  = content[..start].to_string();
-        let right_content = content[start + count..].to_string();
-
-        self.nodes[target].content = left_content;
+        let right_content = self.nodes[target].content.split_off(start + count);
+        self.nodes[target].content.truncate(start);
         self.nodes[target].size = start;
 
         let right_node = Node::new(

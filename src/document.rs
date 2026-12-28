@@ -60,7 +60,7 @@ impl Document {
         self.dotstore.record_delta(&op);
         self.state.local_clock += text_len;
         self.fresh = false;
-        Some(op.to_wire(&self.id_arena))
+        Some(op.into_wire(&self.id_arena))
     }
 
     pub fn del(&mut self, from: usize, to: usize) -> WireDelta {
@@ -76,7 +76,7 @@ impl Document {
         // self.blocks.print_tree(&self.id_arena);
         self.fresh = false;
         // self.state.local_clock += 1;
-        op.to_wire(&self.id_arena)
+        op.into_wire(&self.id_arena)
     }
 
     pub fn read(&mut self) -> String {
@@ -176,7 +176,7 @@ fn extend_block(doc: &mut Document, text: String, block: usize, site: u32) -> De
             doc.blocks.insert_after(&mut doc.dot_index, block, node);
             return Delta {
                 op_type: OperationType::Insert,
-                ids: vec![(Dot{ site, seq: doc.state.local_clock, b_idx: block_idx }, base, seq, seq + text_len)],
+                ids: smallvec::smallvec![(Dot{ site, seq: doc.state.local_clock, b_idx: block_idx }, base, seq, seq + text_len)],
                 origin_left,
                 payload: Some(text),
                 site,
@@ -187,7 +187,7 @@ fn extend_block(doc: &mut Document, text: String, block: usize, site: u32) -> De
     doc.blocks.extend_content(&mut doc.dot_index, block, &text);
     Delta {
         op_type: OperationType::Insert,
-        ids: vec![(Dot{ site, seq: doc.state.local_clock, b_idx: doc.blocks.node_block_idx(block) }, insert_base, insert_offsets.1, insert_offsets.1 + text_len)],
+        ids: smallvec::smallvec![(Dot{ site, seq: doc.state.local_clock, b_idx: doc.blocks.node_block_idx(block) }, insert_base, insert_offsets.1, insert_offsets.1 + text_len)],
         origin_left,
         payload: Some(text),
         site,
@@ -211,7 +211,7 @@ fn local_insert(doc: &mut Document, pos: usize, text: String) -> Delta {
         doc.blocks.insert_first(&mut doc.dot_index, node);
         return Delta {
             op_type: OperationType::Insert,
-            ids: vec![(Dot{ site: doc.state.replica, seq: doc.state.local_clock, b_idx: block_idx }, base, seq, seq + text_len)],
+            ids: smallvec::smallvec![(Dot{ site: doc.state.replica, seq: doc.state.local_clock, b_idx: block_idx }, base, seq, seq + text_len)],
             payload: Some(text),
             site: doc.state.replica,
             origin_left: None,
@@ -258,7 +258,7 @@ fn local_insert(doc: &mut Document, pos: usize, text: String) -> Delta {
  
         return Delta {
             op_type: OperationType::Insert,
-            ids: vec![(Dot{ site: doc.state.replica, seq: doc.state.local_clock, b_idx: block_idx }, base, seq, seq + text_len)],
+            ids: smallvec::smallvec![(Dot{ site: doc.state.replica, seq: doc.state.local_clock, b_idx: block_idx }, base, seq, seq + text_len)],
             payload: Some(text),
             origin_left,
             site: doc.state.replica,
@@ -290,7 +290,7 @@ fn local_insert(doc: &mut Document, pos: usize, text: String) -> Delta {
         doc.blocks.insert_before(&mut doc.dot_index, block, node);
         return Delta {
             op_type: OperationType::Insert,
-            ids: vec![(Dot{ site: doc.state.replica, seq: doc.state.local_clock, b_idx: block_idx }, base, seq, seq + text_len)],
+            ids: smallvec::smallvec![(Dot{ site: doc.state.replica, seq: doc.state.local_clock, b_idx: block_idx }, base, seq, seq + text_len)],
             origin_left,
             payload: Some(text),
             site: doc.state.replica,
@@ -322,7 +322,7 @@ fn local_insert(doc: &mut Document, pos: usize, text: String) -> Delta {
  
     Delta {
         op_type: OperationType::Insert,
-        ids: vec![(Dot{ site: doc.state.replica, seq: doc.state.local_clock, b_idx: block_idx }, base, seq, seq + text_len)],
+        ids: smallvec::smallvec![(Dot{ site: doc.state.replica, seq: doc.state.local_clock, b_idx: block_idx }, base, seq, seq + text_len)],
         origin_left,
         payload: Some(text),
         site: doc.state.replica,
@@ -343,7 +343,7 @@ fn remote_insert(doc: &mut Document, op: &WireDelta) -> Identifier {
 
 fn local_delete(doc: &mut Document, from: usize, to: usize) -> Delta {
     let mut num_delete = to - from;
-    let mut del_info = vec![];
+    let mut del_info = smallvec::SmallVec::new();
     let curr = from;
  
     while num_delete > 0 {

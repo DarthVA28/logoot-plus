@@ -1,4 +1,4 @@
-use std::collections::{HashSet, HashMap};
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 
 use ahash::AHashMap;
 use smallvec::SmallVec;

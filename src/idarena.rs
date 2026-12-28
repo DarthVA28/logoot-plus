@@ -432,27 +432,26 @@ pub fn generate_base(
     high_base: Identifier, high_extra: u32,
     state: &mut State,
 ) -> Identifier {
-    let low_slice = arena.get_slice(low_base);
-    let high_slice = arena.get_slice(high_base);
+    // low_full = low_base ++ [low_extra], high_full = high_base ++ [high_extra], read in place.
+    let low_len = low_base.depth() as usize;
+    let high_len = high_base.depth() as usize;
+    #[inline(always)]
+    fn at(arena: &IdArena, base: Identifier, base_len: usize, extra: u32, i: usize) -> Option<u32> {
+        if i < base_len { Some(arena.data[base.offset as usize + i]) }
+        else if i == base_len { Some(extra) }
+        else { None }
+    }
 
-    let mut low_full: Vec<u32> = Vec::with_capacity(low_slice.len() + 1);
-    low_full.extend_from_slice(low_slice);
-    low_full.push(low_extra);
-
-    let mut high_full: Vec<u32> = Vec::with_capacity(high_slice.len() + 1);
-    high_full.extend_from_slice(high_slice);
-    high_full.push(high_extra);
-
-    let mut new_path: Vec<u32> = Vec::new();
+    let start = arena.data.len();
     let mut depth = 0;
     let mut high_unconstrained = false;
 
     loop {
-        let l_c = low_full.get(depth * 2).copied().unwrap_or(0);
+        let l_c = at(arena, low_base, low_len, low_extra, depth * 2).unwrap_or(0);
         let h_c = if high_unconstrained {
             MAX_VALUE
         } else {
-            high_full.get(depth * 2).copied().unwrap_or(MAX_VALUE)
+            at(arena, high_base, high_len, high_extra, depth * 2).unwrap_or(MAX_VALUE)
         };
 
         let l_p = decode_priority(l_c) + 1;
@@ -460,16 +459,16 @@ pub fn generate_base(
 
         if l_p < h_p {
             let chosen = state.rng.random_range(l_p..h_p);
-            new_path.push(encode_combined(chosen, state.replica));
-            return arena.intern(&new_path);
+            arena.data.push(encode_combined(chosen, state.replica));
+            return Identifier { offset: start as u32, len: (arena.data.len() - start) as u32 };
         }
 
-        let l_s = low_full.get(depth * 2 + 1).copied().unwrap_or(MIN_VALUE);
-        new_path.push(l_c);
-        new_path.push(l_s);
+        let l_s = at(arena, low_base, low_len, low_extra, depth * 2 + 1).unwrap_or(MIN_VALUE);
+        arena.data.push(l_c);
+        arena.data.push(l_s);
 
         if !high_unconstrained {
-            let h_s = high_full.get(depth * 2 + 1).copied().unwrap_or(u32::MAX);
+            let h_s = at(arena, high_base, high_len, high_extra, depth * 2 + 1).unwrap_or(u32::MAX);
             if (l_c, l_s) < (h_c, h_s) {
                 high_unconstrained = true;
             }
