@@ -5,6 +5,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::document::Document;
 use crate::delta::{WireDelta};
+use crate::sync::{DlsReplica, LogEntry};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct TraceFile {
@@ -373,6 +375,57 @@ pub fn merge_remote_cpu_timed_once(
     let elapsed = start.elapsed().as_nanos();
 
     let observed = doc.read();
+    Ok((elapsed, ContentCheck {
+        expected_end_content: generated.trace.end_content.clone(),
+        matches: observed == generated.trace.end_content,
+        observed_content: observed,
+    }))
+}
+
+/// The target's ops for the DLS benchmark, tagged with delta ids: per origin site, a
+/// counter in the order the target applies that site's ops (its own, then the remote ones
+/// in causal order, which is each origin's own order). Built outside the timed region, as
+/// the plain benchmark's ops are.
+pub fn dls_entries(generated: &GeneratedTrace, target: usize) -> Result<(Vec<LogEntry>, Vec<LogEntry>), String> {
+    validate_target(generated, target)?;
+    let mut next: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut tag = |ops: &[WireDelta]| -> Vec<LogEntry> {
+        // Clone first, then wrap: the Arc blocks are then allocated back to back, in replay
+        // order, as the plain benchmark's ops sit in one Vec.
+        let cloned: Vec<WireDelta> = ops.to_vec();
+        cloned.into_iter().map(|op| {
+            let c = next.entry(op.site).or_insert(0);
+            let e = LogEntry { n: *c, op: Arc::new(op) };
+            *c += 1;
+            e
+        }).collect()
+    };
+    let local = tag(&generated.local_ops[target]);
+    let remote = tag(&generated.remote_ops[target]);
+    Ok((local, remote))
+}
+
+/// `merge_remote_cpu_timed_once` through the DLS sync layer: the same replay (the target's
+/// own ops, then every remote op), each delta joined by `DlsReplica::receive` (duplicate
+/// check by id, version vector, delta buffer). No peer ever acks here, so the buffer keeps
+/// every delta.
+pub fn merge_remote_dls_timed_once(
+    generated: &GeneratedTrace,
+    target: usize,
+    local: &[LogEntry],
+    remote: &[LogEntry],
+) -> Result<(u128, ContentCheck), String> {
+    // Deltas arrive owned, as decoded off the wire (decoding is outside the timed region, as
+    // in the plain benchmark): the buffer takes them over without touching a reference count.
+    let local = local.to_vec();
+    let remote = remote.to_vec();
+    let start = Instant::now();
+    let mut r = DlsReplica::new(target as u32);
+    for e in local { r.receive_owned(e); }
+    for e in remote { r.receive_owned(e); }
+    let elapsed = start.elapsed().as_nanos();
+
+    let observed = r.read();
     Ok((elapsed, ContentCheck {
         expected_end_content: generated.trace.end_content.clone(),
         matches: observed == generated.trace.end_content,

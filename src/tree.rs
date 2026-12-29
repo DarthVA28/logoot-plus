@@ -44,6 +44,11 @@ impl Tree {
         self.root.is_none()
     }
 
+    /// Number of nodes (live fragments) in the tree.
+    pub fn node_count(&self) -> usize {
+        self.nodes.len() - self.free_list.len()
+    }
+
     pub fn tree_size(&self) -> usize {
         if let Some(r) = self.root {
             self.nodes[r].subtree_count

@@ -100,7 +100,33 @@ impl Document {
     pub fn apply_op(&mut self, op: &WireDelta) {
         match &op.op_type {
             OperationType::Insert => {
-                remote_insert(self, &op);
+                // Inserts are idempotent: apply only the seqs this replica has not received
+                // (or learned are dead) yet. Anti-entropy and live delivery may overlap.
+                let (dot, base, lo, hi) = &op.ids[0];
+                let fresh = self.dotstore.claim(dot.site, *lo, *hi);
+                if fresh.is_empty() {
+                    return;
+                }
+                if fresh.len() == 1 && fresh[0] == (*lo, *hi) {
+                    remote_insert(self, &op);
+                } else {
+                    let text = op.payload.as_ref().expect("No payload for insert operation");
+                    for &(g_lo, g_hi) in &fresh {
+                        let origin_left = if g_lo == *lo {
+                            op.origin_left
+                        } else {
+                            Some(Dot { site: dot.site, b_idx: dot.b_idx, seq: g_lo - 1 })
+                        };
+                        let part = WireDelta {
+                            op_type: OperationType::Insert,
+                            ids: vec![(Dot { seq: g_lo, ..*dot }, base.clone(), g_lo, g_hi)],
+                            origin_left,
+                            payload: Some(text[(g_lo - lo) as usize..(g_hi - lo) as usize].to_string()),
+                            site: op.site,
+                        };
+                        remote_insert(self, &part);
+                    }
+                }
             },
             OperationType::Delete => {
                 remote_delete(self, &op)
@@ -114,18 +140,52 @@ impl Document {
             }
         }
 
-        // Some operations can now possibly be applied!
+        // Some operations can now possibly be applied! The seqs were marked received by
+        // `claim` above, so a replayed delete sees them as received.
         if op.op_type == OperationType::Insert {
-            for (dot, _, lo, hi) in &op.ids {
-                // Mark before draining: a replayed delete must see these seqs as received.
-                self.dotstore.mark_received(dot.site, *lo, *hi);
-                let pending_ops = self.dotstore.get_pending_for_block(dot.site, dot.b_idx);
-                for op in pending_ops {
-                    self.apply_op(&op);
-                }
+            let dot = &op.ids[0].0;
+            let pending_ops = self.dotstore.get_pending_for_block(dot.site, dot.b_idx);
+            for op in pending_ops {
+                self.apply_op(&op);
             }
         }
 
+        self.fresh = false;
+    }
+
+    /// Insert a fragment none of whose seqs has been received, without marking them
+    /// received: the caller must mark them afterwards (a state join marks its whole causal
+    /// context at the end, in one merge). Pending deletes waiting on the block are replayed.
+    pub fn insert_unreceived_fragment(&mut self, op: &WireDelta) {
+        debug_assert!(op.op_type == OperationType::Insert);
+        remote_insert(self, op);
+        let dot = &op.ids[0].0;
+        for pending in self.dotstore.get_pending_for_block(dot.site, dot.b_idx) {
+            self.apply_op(&pending);
+        }
+        self.fresh = false;
+    }
+
+    /// Delete whatever is live of `site`'s insert seqs in the sorted intervals `ivs`.
+    /// Dots that are not live are ignored (already deleted, or never received).
+    pub fn delete_dot_intervals(&mut self, site: u32, ivs: &[(u32, u32)]) {
+        if ivs.is_empty() { return; }
+        let live = self.dot_index.site_ranges(site);
+        let mut hits: Vec<(u32, u32, u32)> = Vec::new();
+        let mut j = 0;
+        for &(lo, hi, b_idx) in &live {
+            while j < ivs.len() && ivs[j].1 <= lo { j += 1; }
+            let mut k = j;
+            while k < ivs.len() && ivs[k].0 < hi {
+                let ov_lo = lo.max(ivs[k].0);
+                let ov_hi = hi.min(ivs[k].1);
+                if ov_lo < ov_hi { hits.push((b_idx, ov_lo, ov_hi)); }
+                k += 1;
+            }
+        }
+        for (b_idx, lo, hi) in hits {
+            delete_overlapping(self, site, b_idx, lo, hi, |_, _, _| {});
+        }
         self.fresh = false;
     }
 
@@ -398,43 +458,55 @@ fn local_delete(doc: &mut Document, from: usize, to: usize) -> Delta {
 
 fn remote_delete(doc: &mut Document, op: &WireDelta) {
     for (dot, id, start, end) in &op.ids {
-        let ranges = doc.dot_index.overlapping_ranges(dot.site, dot.b_idx, *start, *end);
+        delete_overlapping(doc, dot.site, dot.b_idx, *start, *end, |doc, lo, hi| {
+            defer_unreceived(doc, op.site, dot, id, lo, hi)
+        });
+    }
+}
 
-        if ranges.is_empty() {
-            defer_unreceived(doc, op.site, dot, id, *start, *end);
-            continue;
+/// Delete the live part of seqs [start, end) of block (`site`, `b_idx`); call `on_gap` for
+/// every sub-range that is not live.
+#[inline]
+fn delete_overlapping(
+    doc: &mut Document, site: u32, b_idx: u32, start: u32, end: u32,
+    mut on_gap: impl FnMut(&mut Document, u32, u32),
+) {
+    let ranges = doc.dot_index.overlapping_ranges(site, b_idx, start, end);
+
+    if ranges.is_empty() {
+        on_gap(doc, start, end);
+        return;
+    }
+
+    let mut cursor = end;
+    for &(r_lo, r_hi, block) in ranges.iter().rev() {
+        if cursor > r_hi {
+            on_gap(doc, r_hi, cursor);
         }
 
-        let mut cursor = *end;
-        for &(r_lo, r_hi, block) in ranges.iter().rev() {
-            if cursor > r_hi {
-                defer_unreceived(doc, op.site, dot, id, r_hi, cursor);
-            }
+        let ov_lo = start.max(r_lo);
+        let ov_hi = cursor.min(r_hi);
+        cursor = ov_lo;
+        if ov_lo >= ov_hi { continue; }
 
-            let ov_lo = (*start).max(r_lo);
-            let ov_hi = cursor.min(r_hi);
-            cursor = ov_lo;
-            if ov_lo >= ov_hi { continue; }
+        let block_ranges = doc.blocks.node_ranges(block);
+        let block_size = block_ranges.1 - block_ranges.0;
+        let n = ov_hi - ov_lo;
 
-            let block_ranges = doc.blocks.node_ranges(block);
-            let block_size = block_ranges.1 - block_ranges.0;
-            let n = ov_hi - ov_lo;
-
-            if ov_lo == block_ranges.0 && n >= block_size {
-                doc.blocks.delete_target(&mut doc.dot_index, Some(block));
-            } else if ov_lo == block_ranges.0 {
-                doc.blocks.truncate_content(&mut doc.dot_index, block, n as usize, DelLocation::Start);
-            } else if ov_hi >= block_ranges.1 {
-                doc.blocks.truncate_content(&mut doc.dot_index, block, n as usize, DelLocation::End);
-            } else {
-                let sp = (ov_lo - block_ranges.0) as usize;
-                doc.blocks.delete_middle_at_target(&mut doc.dot_index, block, sp, n as usize);
-            }
+        if ov_lo == block_ranges.0 && n >= block_size {
+            doc.blocks.delete_target(&mut doc.dot_index, Some(block));
+        } else if ov_lo == block_ranges.0 {
+            doc.blocks.truncate_content(&mut doc.dot_index, block, n as usize, DelLocation::Start);
+        } else if ov_hi >= block_ranges.1 {
+            doc.blocks.truncate_content(&mut doc.dot_index, block, n as usize, DelLocation::End);
+        } else {
+            let sp = (ov_lo - block_ranges.0) as usize;
+            doc.blocks.delete_middle_at_target(&mut doc.dot_index, block, sp, n as usize);
         }
+    }
 
-        if cursor > *start {
-            defer_unreceived(doc, op.site, dot, id, *start, cursor);
-        }
+    if cursor > start {
+        on_gap(doc, start, cursor);
     }
 }
 

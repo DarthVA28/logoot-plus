@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use logoot_plus::trace_bench::{
-    ContentCheck, RssStats, TimingStats, TraceStats, generate_operations_for_targets_with_checks,
-    load_trace_file, measure_merge_rss, merge_remote_cpu_timed_once, reload_from_disk_cpu_once,
-    write_oplog,
+    ContentCheck, RssStats, TimingStats, TraceStats, dls_entries, generate_operations_for_targets_with_checks,
+    load_trace_file, measure_merge_rss, merge_remote_cpu_timed_once, merge_remote_dls_timed_once,
+    reload_from_disk_cpu_once, write_oplog,
 };
 
 #[cfg(feature = "mem-heap")]
@@ -31,6 +31,9 @@ struct Config {
     target: Target,
     output: PathBuf,
     oplog: PathBuf,
+    /// merge-time through: `none` (the document alone, the default: what compares with
+    /// other CRDTs) or `dls` (the DLS sync layer on top: delta ids, version vector, buffer).
+    sync: String,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +46,7 @@ enum Target {
 struct OutputFile {
     trace_path: String,
     mode: String,
+    sync: String,
     iterations: usize,
     check_every: Option<usize>,
     trace_stats: TraceStats,
@@ -152,12 +156,18 @@ fn main() {
         };
 
         if matches!(config.mode, Mode::MergeTime | Mode::All) {
+            let entries = if config.sync == "none" { None } else {
+                Some(dls_entries(&generated, target).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) }))
+            };
             match run_with_progress(
                 "merge",
                 target,
                 config.iterations,
                 || {
-                    let (elapsed_ns, check) = merge_remote_cpu_timed_once(&generated, target)?;
+                    let (elapsed_ns, check) = match &entries {
+                        None => merge_remote_cpu_timed_once(&generated, target)?,
+                        Some((local, remote)) => merge_remote_dls_timed_once(&generated, target, local, remote)?,
+                    };
                     Ok(IterationResult {
                         elapsed_ns,
                         content_check: check,
@@ -243,6 +253,7 @@ fn main() {
     let output = OutputFile {
         trace_path: config.input.display().to_string(),
         mode: mode_name(config.mode).to_string(),
+        sync: config.sync.clone(),
         iterations: config.iterations,
         check_every: config.check_every,
         trace_stats: generated.stats,
@@ -281,6 +292,7 @@ fn parse_args(args: Vec<String>) -> Result<Config, String> {
     let mut target = Target::All;
     let mut output = PathBuf::from("results/trace_bench.json");
     let mut oplog = PathBuf::from("results/trace_ops.json");
+    let mut sync = "none".to_string();
 
     let mut i = 1usize;
     while i < args.len() {
@@ -312,6 +324,14 @@ fn parse_args(args: Vec<String>) -> Result<Config, String> {
                     return Err("--check-every must be > 0".to_string());
                 }
                 check_every = Some(parsed);
+            }
+            "--sync" => {
+                i += 1;
+                let val = args.get(i).ok_or("--sync requires none or dls")?;
+                if !["none", "dls"].contains(&val.as_str()) {
+                    return Err(format!("invalid --sync value {val}"));
+                }
+                sync = val.clone();
             }
             "--target" => {
                 i += 1;
@@ -355,6 +375,7 @@ fn parse_args(args: Vec<String>) -> Result<Config, String> {
         target,
         output,
         oplog,
+        sync,
     })
 }
 
@@ -427,6 +448,7 @@ fn print_usage() {
   [--iterations N] \
     [--check-every N] \
   [--target all|INDEX] \
+  [--sync none|dls] \
   [--oplog results/trace_ops.json] \
   [--output results/trace_bench.json]"
     );

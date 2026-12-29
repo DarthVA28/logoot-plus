@@ -9,6 +9,8 @@ pub mod trace_bench;
 pub mod idarena;
 pub mod dotstore;
 pub mod dotindex;
+pub mod codec;
+pub mod sync;
 
 use document::Document;
 use network::Network;
@@ -598,6 +600,51 @@ mod b2_inside_b1_stress {
         // Final full drain in random order, then check convergence
         net.drain_random(&mut rng);
         net.assert_convergence(seed);
+    }
+
+    /// Deep stress where every op may be delivered more than once (anti-entropy and live
+    /// delivery overlap): duplicates must be no-ops.
+    fn run_deep_stress_duplicates(seed: u64) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let n = 3;
+        let mut net = ManualNetwork::new(n);
+        let alphabet: Vec<char> = "abcdefghijklmnopqrstuvwxyz".chars().collect();
+        for round in 0..40 {
+            let site = rng.random_range(0..n);
+            let len = net.read(site).len();
+            if len > 1 && rng.random_range(0..10) < 3 {
+                let from = rng.random_range(0..len);
+                let to = rng.random_range(from + 1..=len);
+                net.del(site, from, to);
+            } else {
+                let pos = if len == 0 { 0 } else { rng.random_range(0..=len) };
+                let text: String = (0..rng.random_range(1..4)).map(|_| alphabet[rng.random_range(0..26)]).collect();
+                net.ins(site, pos, text);
+            }
+            if round % 3 == 0 {
+                for _ in 0..rng.random_range(0..8) {
+                    let candidates: Vec<usize> = (0..n).filter(|&i| !net.pending[i].is_empty()).collect();
+                    if candidates.is_empty() { break; }
+                    let s = candidates[rng.random_range(0..candidates.len())];
+                    let qi = rng.random_range(0..net.pending[s].len());
+                    // Keep a copy queued for a later, duplicate delivery.
+                    if rng.random_bool(0.4) {
+                        let dup = net.pending[s][qi].clone();
+                        net.pending[s].push(dup);
+                    }
+                    net.deliver(s, qi);
+                }
+            }
+        }
+        net.drain_random(&mut rng);
+        net.assert_convergence(seed);
+    }
+
+    #[test]
+    fn test_deep_stress_duplicate_delivery() {
+        for seed in 0..50000 {
+            run_deep_stress_duplicates(seed);
+        }
     }
 
     #[test]

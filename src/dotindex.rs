@@ -128,6 +128,20 @@ impl DotIndex {
         ranges.push((right_start, right_end, right_node as u32)); // right half
     }
 
+    /// Every live range of `site` as (seq_lo, seq_hi, block_idx), sorted by seq_lo.
+    pub fn site_ranges(&self, site: u32) -> Vec<(u32, u32, u32)> {
+        let mut out = Vec::new();
+        if let Some(blocks) = self.replicas.get(site as usize) {
+            for (b_idx, ranges) in blocks.iter().enumerate() {
+                for &(lo, hi, _) in ranges {
+                    out.push((lo, hi, b_idx as u32));
+                }
+            }
+        }
+        out.sort_unstable_by_key(|&(lo, _, _)| lo);
+        out
+    }
+
     pub fn total_ranges(&self) -> usize {
         self.replicas.iter().map(|blocks| blocks.iter().map(|r| r.len()).sum::<usize>()).sum()
     }
