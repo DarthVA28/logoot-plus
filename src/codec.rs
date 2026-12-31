@@ -66,6 +66,9 @@ impl<'a> Dec<'a> {
 
     pub fn is_empty(&self) -> bool { self.pos >= self.buf.len() }
 
+    /// Bytes read so far.
+    pub fn pos(&self) -> usize { self.pos }
+
     #[inline]
     pub fn u8(&mut self) -> u8 {
         let v = *self.buf.get(self.pos).expect("malformed message: truncated");

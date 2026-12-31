@@ -11,6 +11,7 @@ pub mod dotstore;
 pub mod dotindex;
 pub mod codec;
 pub mod sync;
+pub mod opsync;
 
 use document::Document;
 use network::Network;

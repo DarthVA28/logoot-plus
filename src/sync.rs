@@ -37,6 +37,30 @@ pub struct LogEntry {
     pub op: Arc<WireDelta>,
 }
 
+/// Give each delta of a stream (say, a trace's ops in the order they were made) its id:
+/// per origin, counters 0, 1, 2, ...
+pub fn tag_ops(ops: &[WireDelta]) -> Vec<LogEntry> {
+    let mut next: AHashMap<u32, u32> = AHashMap::new();
+    ops.iter().map(|op| {
+        let n = next.entry(op.site).or_insert(0);
+        let e = LogEntry { n: *n, op: Arc::new(op.clone()) };
+        *n += 1;
+        e
+    }).collect()
+}
+
+/// One replica's side of an anti-entropy session; messages are bytes. `DlsReplica`
+/// implements it, and so does the op-based baseline (`opsync`), so that experiments run
+/// both through the same sessions.
+pub trait Peer {
+    /// What this replica holds, for the peer to work out what it lacks.
+    fn digest(&self) -> Vec<u8>;
+    /// What a peer with `peer_digest` lacks: the payload and its item count.
+    fn reply(&mut self, peer_digest: &[u8]) -> (Vec<u8>, usize);
+    /// Join a peer's reply.
+    fn absorb(&mut self, payload: &[u8]);
+}
+
 /// Element flags in a STATE reply: how the fragment's left origin is given, and whether its
 /// base id is the previous element's.
 const ORIGIN_NONE: u8 = 0;
@@ -61,12 +85,14 @@ const E_SAME_BASE: u8 = 4;
 ///     ever seen (live or deleted), so deletes need no tombstones;
 ///   - V, a version vector of delta ids (`seen`): every delta gets an id (origin, counter),
 ///     and X is the join of the deltas in V, so equal V means equal X;
-///   - B, a buffer of recent deltas (`buffer`), in the order they were joined;
-///   - per peer, how much of B it is known to have (`acked`).
+///   - B, a buffer of recent deltas (`meta`, `bytes`), in the order they were joined, each
+///     kept as its wire message;
+///   - per peer, per origin, how many of the origin's first deltas it is known to have
+///     (`peer_prefix`).
 ///
 /// A round between replicas i and j (`pull`: one way; `anti_entropy`: both ways):
-///   1. j sends its digest: (V_j, C_j). It doubles as an ack: i notes which of its buffered
-///      deltas j has.
+///   1. j sends its digest: (V_j, C_j). It doubles as an ack: i notes, per origin, how many
+///      of the origin's first deltas j has.
 ///   2. i replies with one of:
 ///      - EMPTY, if j has every delta i has;
 ///      - DELTAS, the deltas j lacks, if B still holds them all and they are few (fewer than
@@ -75,9 +101,11 @@ const E_SAME_BASE: u8 = 4;
 ///        seen, the dots j has seen that are deleted at i, C_i and V_i.
 ///   3. j joins the reply into its state.
 ///
-/// A buffered delta is dropped once every peer's digest shows it has it (a few at a time,
-/// as new deltas arrive). With `cap`, the oldest are dropped past that length even if a
-/// peer lacks them: that peer then gets STATE.
+/// A buffered delta is dropped once every peer's digest shows it has it and every earlier
+/// delta of the same origin (a few at a time, as new deltas arrive), except the newest
+/// `retain`, which stay so that a peer only slightly behind still gets DELTAS. With `cap`,
+/// the oldest are dropped past that length even if a peer lacks them: that peer then gets
+/// STATE.
 #[derive(Clone, Debug)]
 pub struct DlsReplica {
     /// X: the document. Its dot store holds the causal context C: every dot ever seen,
@@ -85,26 +113,52 @@ pub struct DlsReplica {
     pub doc: Document,
     /// V: per origin (sorted), the ids of the deltas joined into `state`.
     seen: Intervals,
-    /// B: recent deltas, oldest first.
-    buffer: VecDeque<LogEntry>,
-    /// Per origin: counter -> absolute buffer position (index + `popped`).
-    index: AHashMap<u32, Slots>,
+    /// B: recent deltas, oldest first, as their wire messages (`encode_delta`) back to back.
+    /// Buffering a delta copies its message; dropping the oldest only moves the start, and
+    /// the dropped bytes are reclaimed in bulk. A DELTAS reply copies messages.
+    bytes: Vec<u8>,
+    /// The offset of `bytes[0]`, counted over every byte ever buffered.
+    bytes_base: u64,
+    /// Per buffered delta, oldest first: its id and where its message starts.
+    meta: VecDeque<Buffered>,
+    /// Deltas dropped so far: the absolute position of `meta[0]`.
     popped: u64,
     next_n: u32,
     /// The other replicas. Empty: drop buffered deltas only past `cap`.
     peers: Vec<u32>,
-    /// Per peer: the absolute buffer position before which it has every delta.
-    acked: AHashMap<u32, u64>,
-    /// The least of `acked` over `peers`: deltas before it may be dropped.
-    low_ack: u64,
+    /// Per peer, from its last digest: per origin (sorted), how many of the origin's first
+    /// deltas it has (the run of its V from counter 0).
+    peer_prefix: AHashMap<u32, Vec<(u32, u32)>>,
+    /// Per origin (sorted): the least of `peer_prefix` over `peers`. Every peer has the
+    /// origin's deltas below it, so buffered ones may be dropped. Recomputed only when a
+    /// digest has come since (`stable_dirty`) and the oldest buffered delta is not below it.
+    stable: Vec<(u32, u32)>,
+    stable_dirty: bool,
     /// Most deltas kept; `None`: no limit beyond acks.
     pub cap: Option<usize>,
+    /// The newest deltas kept even once every peer has them (bounded by `cap`).
+    pub retain: usize,
     /// Reply with state when the peer lacks more deltas than this many per live fragment.
     pub state_per_fragment: f64,
+    /// What a peer gets when the deltas it lacks are no longer buffered.
+    pub catch_up: CatchUp,
     /// Largest buffer length reached.
     pub max_buffered: usize,
     /// Replies sent, by kind.
     pub stats: DlsStats,
+}
+
+/// What a peer gets when the deltas it lacks are no longer all buffered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatchUp {
+    /// DLS: the minimal state delta, joined into whatever the peer holds.
+    StateDelta,
+    /// The op-based baseline with a truncated log: a snapshot of the whole state, which
+    /// replaces the peer's (an op-based CRDT has no join). So it may only go to a peer that
+    /// holds nothing this replica lacks. It is sent when the log no longer holds what the
+    /// peer lacks, and, like state, when the peer lacks more than `state_per_fragment` ops
+    /// per live fragment; otherwise the peer gets the logged ops.
+    Snapshot,
 }
 
 /// Replies a replica sent, by kind.
@@ -119,7 +173,6 @@ pub struct DlsStats {
 /// once the missing deltas reach 0.2 to 0.45 times the number of live fragments.
 pub const DEFAULT_STATE_PER_FRAGMENT: f64 = 0.33;
 
-const NOT_BUFFERED: u64 = u64::MAX;
 
 /// Buffered deltas dropped (at most) per new delta. Above one, the buffer drains while
 /// deltas keep arriving. Dropping a little at a time, not in bulk after a round, matters for
@@ -127,45 +180,35 @@ const NOT_BUFFERED: u64 = u64::MAX;
 /// deltas the next rounds apply (in cluster runs, bulk drops made rounds up to 1.5x slower).
 const DROPS_PER_DELTA: usize = 2;
 
-/// One origin's counters -> buffer positions, from `base` on.
-#[derive(Clone, Debug, Default)]
-struct Slots {
-    base: u32,
-    pos: VecDeque<u64>,
+/// A buffered delta: its id, and where its message starts in `DlsReplica::bytes` (an
+/// absolute offset).
+#[derive(Clone, Copy, Debug)]
+struct Buffered {
+    site: u32,
+    n: u32,
+    start: u64,
 }
 
-impl Slots {
-    fn get(&self, n: u32) -> Option<u64> {
-        let i = n.checked_sub(self.base)? as usize;
-        self.pos.get(i).copied().filter(|&p| p != NOT_BUFFERED)
-    }
+/// Dropped bytes are reclaimed once at least this many, and at least half the buffer.
+const COMPACT_MIN: usize = 4096;
 
-    fn set(&mut self, n: u32, p: u64) {
-        if self.pos.is_empty() {
-            self.base = n;
-        } else if n < self.base {
-            for _ in 0..self.base - n { self.pos.push_front(NOT_BUFFERED); }
-            self.base = n;
-        }
-        let i = (n - self.base) as usize;
-        if i >= self.pos.len() { self.pos.resize(i + 1, NOT_BUFFERED); }
-        self.pos[i] = p;
-    }
+/// A delta's wire message, as sent live and kept in the buffer: its counter, then the op
+/// encoded on its own.
+pub fn encode_delta(e: &LogEntry) -> Vec<u8> {
+    let mut enc = Enc::new();
+    write_delta(&mut enc, e.n, &e.op);
+    enc.buf
+}
 
-    fn clear(&mut self, n: u32) {
-        if let Some(slot) = n.checked_sub(self.base).and_then(|i| self.pos.get_mut(i as usize)) {
-            *slot = NOT_BUFFERED;
-        }
-        while self.pos.front() == Some(&NOT_BUFFERED) {
-            self.pos.pop_front();
-            self.base += 1;
-        }
-    }
+fn write_delta(enc: &mut Enc, n: u32, op: &WireDelta) {
+    enc.u32(n);
+    OpEncoder::new().op(enc, op);
 }
 
 const R_EMPTY: u8 = 0;
 const R_DELTAS: u8 = 1;
 const R_STATE: u8 = 2;
+const R_SNAPSHOT: u8 = 3;
 
 fn iv_contains(ivs: &[(u32, u32)], v: u32) -> bool {
     let i = ivs.partition_point(|&(_, hi)| hi <= v);
@@ -189,15 +232,19 @@ impl DlsReplica {
         DlsReplica {
             doc: Document::new(site),
             seen: Vec::new(),
-            buffer: VecDeque::new(),
-            index: AHashMap::new(),
+            bytes: Vec::new(),
+            bytes_base: 0,
+            meta: VecDeque::new(),
             popped: 0,
             next_n: 0,
             peers: Vec::new(),
-            acked: AHashMap::new(),
-            low_ack: 0,
+            peer_prefix: AHashMap::new(),
+            stable: Vec::new(),
+            stable_dirty: false,
             cap: None,
+            retain: 0,
             state_per_fragment: DEFAULT_STATE_PER_FRAGMENT,
+            catch_up: CatchUp::StateDelta,
             max_buffered: 0,
             stats: DlsStats::default(),
         }
@@ -210,10 +257,15 @@ impl DlsReplica {
     pub fn set_members(&mut self, members: Vec<u32>) {
         let me = self.site();
         self.peers = members.into_iter().filter(|&m| m != me).collect();
-        self.update_low_ack();
+        self.stable_dirty = true;
     }
 
-    pub fn buffered(&self) -> usize { self.buffer.len() }
+    pub fn buffered(&self) -> usize { self.meta.len() }
+
+    /// Bytes of the buffered deltas' messages.
+    pub fn buffered_bytes(&self) -> usize {
+        self.meta.front().map_or(0, |m| (self.end_offset() - m.start) as usize)
+    }
 
     /// How many deltas this replica has joined.
     pub fn known(&self) -> usize { self.seen.iter().map(|(_, v)| iv_len(v)).sum() }
@@ -233,26 +285,59 @@ impl DlsReplica {
         &mut self.seen[i].1
     }
 
-    fn push(&mut self, e: LogEntry) {
-        iv_insert(self.seen_at(e.op.site), e.n, e.n + 1);
-        self.index.entry(e.op.site).or_default().set(e.n, self.popped + self.buffer.len() as u64);
-        self.buffer.push_back(e);
-        if self.cap.is_some_and(|c| self.buffer.len() > c) { self.pop(); }
-        self.max_buffered = self.max_buffered.max(self.buffer.len());
+    /// Buffer a delta whose message is in `bytes` from `start` on (just appended).
+    fn push_at(&mut self, site: u32, n: u32, start: u64) {
+        iv_insert(self.seen_at(site), n, n + 1);
+        self.meta.push_back(Buffered { site, n, start });
+        if self.cap.is_some_and(|c| self.meta.len() > c) { self.pop(); }
+        self.max_buffered = self.max_buffered.max(self.meta.len());
         self.collect_upto(DROPS_PER_DELTA);
     }
 
+    fn end_offset(&self) -> u64 { self.bytes_base + self.bytes.len() as u64 }
+
+    /// Buffer a delta with its message.
+    fn push_msg(&mut self, site: u32, n: u32, msg: &[u8]) {
+        let start = self.end_offset();
+        self.bytes.extend_from_slice(msg);
+        self.push_at(site, n, start);
+    }
+
+    /// Buffer a delta, encoding its message in place.
+    fn push_op(&mut self, n: u32, op: &WireDelta) {
+        let start = self.end_offset();
+        let mut enc = Enc { buf: std::mem::take(&mut self.bytes) };
+        write_delta(&mut enc, n, op);
+        self.bytes = enc.buf;
+        self.push_at(op.site, n, start);
+    }
+
+    /// Drop the oldest buffered delta. Its bytes stay until enough have been dropped: then
+    /// the rest moves to the front, which moves no more bytes than were dropped.
     fn pop(&mut self) {
-        if let Some(e) = self.buffer.pop_front() {
-            if let Some(s) = self.index.get_mut(&e.op.site) { s.clear(e.n); }
-            self.popped += 1;
+        if self.meta.pop_front().is_none() { return; }
+        self.popped += 1;
+        let head = match self.meta.front() {
+            Some(m) => (m.start - self.bytes_base) as usize,
+            None => self.bytes.len(),
+        };
+        if self.meta.is_empty() || (head >= COMPACT_MIN && head * 2 >= self.bytes.len()) {
+            self.bytes.drain(..head);
+            self.bytes_base += head as u64;
         }
+    }
+
+    /// The message of the buffered delta at index `i` of `meta`.
+    fn msg(&self, i: usize) -> &[u8] {
+        let start = (self.meta[i].start - self.bytes_base) as usize;
+        let end = self.meta.get(i + 1).map_or(self.bytes.len(), |m| (m.start - self.bytes_base) as usize);
+        &self.bytes[start..end]
     }
 
     fn record_local(&mut self, op: WireDelta) -> LogEntry {
         let e = LogEntry { n: self.next_n, op: Arc::new(op) };
         self.next_n += 1;
-        self.push(e.clone());
+        self.push_op(e.n, &e.op);
         e
     }
 
@@ -268,52 +353,88 @@ impl DlsReplica {
     }
 
     /// Join a delta delivered live or by anti-entropy; duplicates are dropped.
+    /// The delta's message is encoded for the buffer: when it came off the wire, use
+    /// `receive_encoded` or `receive_msg`, which keep the message as received.
     pub fn receive(&mut self, e: &LogEntry) -> bool {
         if self.has(e.op.site, e.n) { return false; }
         self.doc.apply_remote_op(&e.op);
-        self.push(e.clone());
+        self.push_op(e.n, &e.op);
         true
     }
 
-    /// `receive` for a delta this replica owns (just decoded): no reference count to bump.
-    pub fn receive_owned(&mut self, e: LogEntry) -> bool {
-        if self.has(e.op.site, e.n) { return false; }
-        self.doc.apply_remote_op(&e.op);
-        self.push(e);
+    /// `receive` for an owned delta.
+    pub fn receive_owned(&mut self, e: LogEntry) -> bool { self.receive(&e) }
+
+    /// `receive` for a delta that came with its wire message (`encode_delta`), already
+    /// decoded into `e`: the buffer keeps `msg` as is.
+    pub fn receive_encoded(&mut self, e: &LogEntry, msg: &[u8]) -> bool {
+        self.join(e.n, &e.op, msg)
+    }
+
+    /// `receive` for a wire message (`encode_delta`): decode, join, and buffer it as is.
+    pub fn receive_msg(&mut self, msg: &[u8]) -> bool {
+        let mut d = Dec::new(msg);
+        let n = d.u32();
+        let op = OpDecoder::new().op(&mut d);
+        self.join(n, &op, msg)
+    }
+
+    fn join(&mut self, n: u32, op: &WireDelta, msg: &[u8]) -> bool {
+        if self.has(op.site, n) { return false; }
+        self.doc.apply_remote_op(op);
+        self.push_msg(op.site, n, msg);
         true
     }
 
-    /// A digest from `peer` acks every buffered delta its V holds. Moves `peer`'s ack past
-    /// the leading run of buffered deltas it has.
-    fn ack(&mut self, peer: u32, peer_seen: &Intervals) {
+    /// A digest from `peer` acks the deltas its V holds. Only each origin's run from counter
+    /// 0 is kept: the oldest buffered delta goes first, and a delta past a gap in the run
+    /// mostly sits behind the gap's own delta in the buffer anyway.
+    fn note_digest(&mut self, peer: u32, peer_seen: &Intervals) {
         if !self.peers.contains(&peer) { return; }
-        let end = self.popped + self.buffer.len() as u64;
-        let a = self.acked.entry(peer).or_insert(0);
-        let mut pos = (*a).max(self.popped);
-        while pos < end {
-            let e = &self.buffer[(pos - self.popped) as usize];
-            if !lookup(peer_seen, e.op.site).is_some_and(|v| iv_contains(v, e.n)) { break; }
-            pos += 1;
+        let p = self.peer_prefix.entry(peer).or_default();
+        p.clear();
+        p.extend(peer_seen.iter().filter_map(|(site, ivs)| match ivs.first() {
+            Some(&(0, hi)) => Some((*site, hi)),
+            _ => None,
+        }));
+        self.stable_dirty = true;
+    }
+
+    fn refresh_stable(&mut self) {
+        self.stable_dirty = false;
+        self.stable.clear();
+        let mut peers = self.peers.iter();
+        let Some(p) = peers.next().and_then(|q| self.peer_prefix.get(q)) else { return };
+        self.stable.extend_from_slice(p);
+        for q in peers {
+            let Some(p) = self.peer_prefix.get(q) else { self.stable.clear(); return };
+            // The origins both have, at the lesser prefix.
+            let mut j = 0;
+            self.stable.retain_mut(|(site, hi)| {
+                while j < p.len() && p[j].0 < *site { j += 1; }
+                if j < p.len() && p[j].0 == *site { *hi = (*hi).min(p[j].1); true } else { false }
+            });
         }
-        *a = pos;
-        self.update_low_ack();
     }
 
-    fn update_low_ack(&mut self) {
-        self.low_ack = self.peers.iter()
-            .map(|p| self.acked.get(p).copied().unwrap_or(0))
-            .min()
-            .unwrap_or(0);
+    fn is_stable(&self, site: u32, n: u32) -> bool {
+        self.stable.binary_search_by_key(&site, |(s, _)| *s).is_ok_and(|i| n < self.stable[i].1)
     }
 
-    /// Drop every buffered delta that every peer has; returns how many. Replicas do this on
+    /// Drop every buffered delta that every peer has, but the newest `retain`; returns how many. Replicas do this on
     /// their own a few at a time (`DROPS_PER_DELTA` per new delta); a caller may also run
     /// it, say on an idle replica.
     pub fn collect(&mut self) -> usize { self.collect_upto(usize::MAX) }
 
     fn collect_upto(&mut self, max: usize) -> usize {
         let mut n = 0;
-        while n < max && !self.buffer.is_empty() && self.popped < self.low_ack {
+        while n < max && self.meta.len() > self.retain {
+            let Some(&m) = self.meta.front() else { break };
+            if !self.is_stable(m.site, m.n) {
+                if !self.stable_dirty { break; }
+                self.refresh_stable();
+                if !self.is_stable(m.site, m.n) { break; }
+            }
             self.pop();
             n += 1;
         }
@@ -361,7 +482,7 @@ impl DlsReplica {
         let peer = d.u32();
         let peer_seen = d.intervals();
         let peer_ctx = d.intervals();
-        self.ack(peer, &peer_seen);
+        self.note_digest(peer, &peer_seen);
         if peer_seen == self.seen {
             self.stats.empty += 1;
             return (vec![R_EMPTY], 0);
@@ -384,34 +505,70 @@ impl DlsReplica {
             self.stats.empty += 1;
             return (vec![R_EMPTY], 0);
         }
-        let many = n_missing as f64 > self.state_per_fragment * self.doc.blocks.node_count() as f64;
-        let mut idxs: Vec<u64> = Vec::new();
-        let covered = !many && {
-            idxs.reserve(n_missing);
-            missing.iter().all(|(site, ivs)| {
-                let Some(slots) = self.index.get(site) else { return false };
-                ivs.iter().all(|&(lo, hi)| (lo..hi).all(|n| match slots.get(n) {
-                    Some(p) => { idxs.push(p - self.popped); true }
-                    None => false,
-                }))
-            })
-        };
-        if !covered {
+        // A snapshot replaces the peer's state: only for a peer that has nothing we lack.
+        let peer_within = self.catch_up == CatchUp::Snapshot && peer_seen.iter().all(|(site, ivs)| {
+            lookup(&self.seen, *site).is_some_and(|mine| iv_subtract(ivs, mine).is_empty())
+        });
+        let many = (self.catch_up == CatchUp::StateDelta || peer_within)
+            && n_missing as f64 > self.state_per_fragment * self.doc.blocks.node_count() as f64;
+        let mut picked: Vec<usize> = Vec::new();
+        if !many {
+            picked.reserve(n_missing);
+            // Find the missing deltas in the buffer, newest first: a peer mostly lacks recent
+            // deltas, so the scan stops early. Per origin in `missing`, a cursor into its
+            // intervals: back along the buffer an origin's counters mostly descend, so the
+            // cursor only moves down and a delta costs a comparison or two; one out of order
+            // falls back to a search.
+            let mut cursor: Vec<usize> = missing.iter().map(|(_, ivs)| ivs.len()).collect();
+            let (mut c_site, mut c_idx) = (u32::MAX, None);
+            for (k, m) in self.meta.iter().enumerate().rev() {
+                if picked.len() == n_missing { break; }
+                if m.site != c_site {
+                    c_site = m.site;
+                    c_idx = missing.binary_search_by_key(&m.site, |(s, _)| *s).ok();
+                }
+                let Some(si) = c_idx else { continue };
+                let ivs = &missing[si].1;
+                let c = &mut cursor[si];
+                let hit = if *c < ivs.len() && ivs[*c].0 <= m.n {
+                    iv_contains(ivs, m.n)
+                } else {
+                    while *c > 0 && ivs[*c - 1].0 > m.n { *c -= 1; }
+                    *c > 0 && m.n < ivs[*c - 1].1
+                };
+                if hit { picked.push(k); }
+            }
+            picked.reverse();
+        }
+        if many || picked.len() < n_missing {
             self.stats.state += 1;
-            return self.state_reply(&peer_ctx);
+            return match self.catch_up {
+                CatchUp::StateDelta => self.state_reply(&peer_ctx),
+                CatchUp::Snapshot => {
+                    assert!(peer_within, "a snapshot would discard ops the peer holds and this replica lacks");
+                    // The whole state: the state delta to a peer that has nothing.
+                    let (mut buf, n) = self.state_reply(&Vec::new());
+                    buf[0] = R_SNAPSHOT;
+                    (buf, n)
+                }
+            };
         }
         self.stats.deltas += 1;
-        idxs.sort_unstable();
-        let mut e = Enc::with_capacity(idxs.len() * 24);
+        // The messages, copied as they are: runs of consecutive deltas in one copy.
+        let mut e = Enc::with_capacity(8 + picked.iter().map(|&i| self.msg(i).len()).sum::<usize>());
         e.u8(R_DELTAS);
-        e.u32(idxs.len() as u32);
-        let mut enc = OpEncoder::new();
-        for &i in &idxs {
-            let entry = &self.buffer[i as usize];
-            e.u32(entry.n);
-            enc.op(&mut e, &entry.op);
+        e.u32(picked.len() as u32);
+        let mut k = 0;
+        while k < picked.len() {
+            let mut j = k + 1;
+            while j < picked.len() && picked[j] == picked[j - 1] + 1 { j += 1; }
+            let start = (self.meta[picked[k]].start - self.bytes_base) as usize;
+            let last = picked[j - 1];
+            let end = self.meta.get(last + 1).map_or(self.bytes.len(), |m| (m.start - self.bytes_base) as usize);
+            e.bytes(&self.bytes[start..end]);
+            k = j;
         }
-        (e.buf, idxs.len())
+        (e.buf, picked.len())
     }
 
     /// Join a peer's reply.
@@ -420,31 +577,55 @@ impl DlsReplica {
         match d.u8() {
             R_EMPTY => {}
             R_DELTAS => {
+                // Each delta is its wire message: decode it, and buffer the message as is.
                 let count = d.u32();
-                let mut dec = OpDecoder::new();
                 for _ in 0..count {
+                    let start = d.pos();
                     let n = d.u32();
-                    let op = dec.op(&mut d);
-                    self.receive_owned(LogEntry { n, op: Arc::new(op) });
+                    let op = OpDecoder::new().op(&mut d);
+                    self.join(n, &op, &payload[start..d.pos()]);
                 }
             }
-            _ => {
-                // STATE. The sender's context goes in last: marking it before the elements
-                // are inserted would make those inserts no-ops.
-                let ctx = d.intervals();
-                self.absorb_elements(&mut d);
-                for (site, ivs) in d.intervals() {
-                    self.doc.delete_dot_intervals(site, &ivs);
-                }
-                self.absorb_context(&ctx);
-                // Now X here includes X there, so V there is ours too.
-                let their_seen = d.intervals();
-                self.merge_seen(&their_seen);
+            R_SNAPSHOT => {
+                // Replace the state: start from an empty document and take the snapshot in.
+                // Sound only if this replica holds nothing the snapshot lacks (say, ops of
+                // its own not yet sent), which the experiments ensure.
+                let before = std::mem::take(&mut self.seen);
+                self.doc = Document::new(self.site());
+                self.absorb_state(&mut d);
+                assert!(before.iter().all(|(site, ivs)| {
+                    lookup(&self.seen, *site).is_some_and(|now| iv_subtract(ivs, now).is_empty())
+                }), "snapshot lacks deltas the replica holds");
             }
+            _ => self.absorb_state(&mut d),
         }
     }
 
+    /// Join a STATE reply (or a snapshot, into an empty state).
+    fn absorb_state(&mut self, d: &mut Dec) {
+        // The sender's context goes in last: marking it before the elements are inserted
+        // would make those inserts no-ops.
+        let ctx = d.intervals();
+        self.absorb_elements(d);
+        for (site, ivs) in d.intervals() {
+            self.doc.delete_dot_intervals(site, &ivs);
+        }
+        self.absorb_context(&ctx);
+        // Now X here includes X there, so V there is ours too.
+        let their_seen = d.intervals();
+        self.merge_seen(&their_seen);
+    }
+
     pub fn read(&mut self) -> String { self.doc.read() }
+
+    /// The number of live fragments: what a STATE reply is proportional to.
+    pub fn fragments(&self) -> usize { self.doc.blocks.node_count() }
+}
+
+impl Peer for DlsReplica {
+    fn digest(&self) -> Vec<u8> { DlsReplica::digest(self) }
+    fn reply(&mut self, peer_digest: &[u8]) -> (Vec<u8>, usize) { DlsReplica::reply(self, peer_digest) }
+    fn absorb(&mut self, payload: &[u8]) { DlsReplica::absorb(self, payload) }
 }
 
 // ─── State deltas: the minimal delta from this state to a peer's ─────────────────────
@@ -453,6 +634,16 @@ impl DlsReplica {
     /// Every dot this replica has seen: received inserts, plus the dots of deletes that
     /// are waiting for their insert (those dots are known to be dead).
     fn context(&self) -> Intervals {
+        let pending = &self.doc.dotstore.pending;
+        if pending.values().all(|ops| ops.is_empty()) {
+            // The usual case: nothing pending, the context is what was received.
+            let mut out: Intervals = self.doc.dotstore.received_sites()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(s, v)| (s, v.to_vec()))
+                .collect();
+            out.sort_unstable_by_key(|(s, _)| *s);
+            return out;
+        }
         let mut ctx: AHashMap<u32, Vec<(u32, u32)>> = self.doc.dotstore.received_sites()
             .map(|(s, v)| (s, v.to_vec()))
             .collect();
@@ -602,7 +793,7 @@ impl SyncReport {
 }
 
 /// `receiver` catches up with `sender` (one direction): digest, then reply.
-pub fn pull(receiver: &mut DlsReplica, sender: &mut DlsReplica) -> SyncReport {
+pub fn pull<R: Peer>(receiver: &mut R, sender: &mut R) -> SyncReport {
     let digest = receiver.digest();
     let (payload, items) = sender.reply(&digest);
     receiver.absorb(&payload);
@@ -611,7 +802,7 @@ pub fn pull(receiver: &mut DlsReplica, sender: &mut DlsReplica) -> SyncReport {
 
 /// Two-way anti-entropy between `a` and `b`, started by `b`:
 /// b -> a: digest; a -> b: reply + a's digest; b -> a: counter-reply.
-pub fn anti_entropy(a: &mut DlsReplica, b: &mut DlsReplica) -> SyncReport {
+pub fn anti_entropy<R: Peer>(a: &mut R, b: &mut R) -> SyncReport {
     let m1 = b.digest();
     let (payload, items_a) = a.reply(&m1);
     let m2 = frame(&a.digest(), &payload);
@@ -897,6 +1088,27 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_catch_up_replaces_state() {
+        // The truncated op-based baseline: a peer whose missing ops are no longer logged
+        // gets the whole state, which replaces its own; one whose are logged gets the ops.
+        for (edits, cap) in [(60, Some(0)), (60, None)] {
+            let (mut a, mut b) = diverged(edits, cap);
+            a.catch_up = CatchUp::Snapshot;
+            // The test document is a single fragment: count by ops, so ops go while logged.
+            a.state_per_fragment = f64::INFINITY;
+            let expected = if cap.is_some() { R_SNAPSHOT } else { R_DELTAS };
+            assert_eq!(reply_kind(&mut a, &b), expected);
+            pull(&mut b, &mut a);
+            assert_eq!(b.read(), a.read());
+            assert_eq!(b.known(), a.known());
+            // A replica with nothing at all, too.
+            let mut c = DlsReplica::new(9);
+            pull(&mut c, &mut a);
+            assert_eq!(c.read(), a.read());
+        }
+    }
+
+    #[test]
     fn dls_gc_waits_for_every_peer_digest() {
         let mut a = DlsReplica::new(0);
         let mut b = DlsReplica::new(1);
@@ -921,6 +1133,32 @@ mod tests {
         let e = a.ins(0, "y".into()).unwrap();
         b.receive(&e);
         assert_eq!(reply_kind(&mut a, &c), R_DELTAS);
+    }
+
+    #[test]
+    fn dls_retain_keeps_newest_deltas_after_acks() {
+        let mut a = DlsReplica::new(0);
+        let mut b = DlsReplica::new(1);
+        let mut c = DlsReplica::new(2);
+        a.set_members(vec![0, 2]);
+        a.retain = 4;
+        a.state_per_fragment = f64::INFINITY;
+        for i in 0..10 {
+            let e = a.ins(i, "x".into()).unwrap();
+            c.receive(&e);
+            if i < 7 { b.receive(&e); }
+        }
+        anti_entropy(&mut a, &mut c);
+        assert_eq!(a.collect(), 6);
+        assert_eq!(a.buffered(), 4);
+        assert!(a.buffered_bytes() > 0);
+        // b is not a member and lacks the last 3 deltas, all within the newest 4.
+        assert_eq!(reply_kind(&mut a, &b), R_DELTAS);
+        pull(&mut b, &mut a);
+        assert_eq!(b.read(), a.read());
+        // A peer lacking more than the newest 4 gets state.
+        let d = DlsReplica::new(3);
+        assert_eq!(reply_kind(&mut a, &d), R_STATE);
     }
 
     #[test]

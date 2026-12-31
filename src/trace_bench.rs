@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::document::Document;
 use crate::delta::{WireDelta};
-use crate::sync::{DlsReplica, LogEntry};
+use crate::sync::{DlsReplica, LogEntry, encode_delta};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -415,14 +415,12 @@ pub fn merge_remote_dls_timed_once(
     local: &[LogEntry],
     remote: &[LogEntry],
 ) -> Result<(u128, ContentCheck), String> {
-    // Deltas arrive owned, as decoded off the wire (decoding is outside the timed region, as
-    // in the plain benchmark): the buffer takes them over without touching a reference count.
-    let local = local.to_vec();
-    let remote = remote.to_vec();
+    // Deltas arrive with their wire messages, already decoded (decoding is outside the timed
+    // region, as in the plain benchmark): the buffer keeps each message as received.
+    let msgs: Vec<Vec<u8>> = local.iter().chain(remote).map(encode_delta).collect();
     let start = Instant::now();
     let mut r = DlsReplica::new(target as u32);
-    for e in local { r.receive_owned(e); }
-    for e in remote { r.receive_owned(e); }
+    for (e, m) in local.iter().chain(remote).zip(&msgs) { r.receive_encoded(e, m); }
     let elapsed = start.elapsed().as_nanos();
 
     let observed = r.read();
